@@ -83,7 +83,7 @@ signed with:
 "parameters": {
   "package": "ament_cmake_core",
   "revision": 2,
-  "repositories": [{"url": "http://coordinator:8445/rolling-resolute", "key": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n..."}]
+  "repositories": [{"url": "http://coordinator:8445/rolling-resolute/building", "key": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n..."}]
 }
 ```
 

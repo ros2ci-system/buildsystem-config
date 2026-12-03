@@ -51,7 +51,7 @@
       "arch": "amd64",
       "name": "ubuntu-resolute-amd64",
       "repository": "rolling-resolute",
-      "repository_url": "http://coordinator:8445/rolling-resolute",
+      "repository_url": "http://coordinator:8445/rolling-resolute/building",
       "platform": {
         "os": "ubuntu",
         "version": "resolute"
@@ -82,7 +82,7 @@
       "arch": "amd64",
       "name": "rhel-10-amd64",
       "repository": "rolling-el10",
-      "repository_url": "http://coordinator:8445/rolling-el10",
+      "repository_url": "http://coordinator:8445/rolling-el10/building",
       "platform": {
         "os": "rhel",
         "version": "10"
