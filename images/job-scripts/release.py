@@ -4,7 +4,7 @@
 """
 The two jobs a release goes through before anything is built.
 
-Both run inside a job container and follow the agent's contract, as the
+Both run inside a job container and follow the worker's contract, as the
 other job scripts do: parameters in ``params.json``, results in
 ``out/results.json``, exit code 0 for success, 75 for a problem that is
 not the release's own, anything else for a failure.

@@ -4,7 +4,7 @@
 """
 The core workspace job: build a workspace from source and test it.
 
-It runs inside a job container and follows the agent's contract:
+It runs inside a job container and follows the worker's contract:
 
 * parameters come from ``params.json`` in the job directory,
 * the repos file is an input, in the ``in`` subdirectory,

@@ -4,7 +4,7 @@
 """
 The package build job: build one ROS package as a package of the target.
 
-It runs inside a job container and follows the agent's contract, as the
+It runs inside a job container and follows the worker's contract, as the
 core workspace job does:
 
 * parameters come from ``params.json`` in the job directory,
