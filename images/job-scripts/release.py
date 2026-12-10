@@ -59,7 +59,10 @@ C++ compilers after the platform's own. Either may also stand under
 ``deb`` or ``rpm``, and is then added for packages of that format only.
 Each option is one word that starts with a dash. Under ``rpm`` there may
 also be ``undefine_macros``, the names of RPM macros that are undefined
-before the build, such as ``_annotated_build``.
+before the build, such as ``_annotated_build``, and
+``allow_absolute_rpath: true``, for a package whose programs or
+libraries are installed with an absolute run path, which the check of
+an RPM build otherwise refuses.
 
 ``run_with_one_of`` is for a package that depends on a group. Such a
 package is built and run with every member of the group that is built
@@ -138,6 +141,8 @@ MACRO = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{2,63}$')
 FORMATS = ('deb', 'rpm')
 SETTINGS = {'cmake_args': OPTION, 'compiler_flags': OPTION}
 SETTINGS_OF = {'deb': {}, 'rpm': {'undefine_macros': MACRO}}
+# The settings that are true or false, which only one format has.
+SWITCHES_OF = {'deb': (), 'rpm': ('allow_absolute_rpath',)}
 # The setting that is not a list of words: groups, each with a member.
 ONE_OF = 'run_with_one_of'
 COMMIT = re.compile(r'^[0-9a-f]{40}([0-9a-f]{24})?$')
@@ -277,7 +282,7 @@ def read_build(build):
         if not isinstance(package, str) or not NAME.match(package) or not isinstance(said, dict):
             return None, '"build" must name packages, each with its settings'
 
-        def words(holder, allowed, where):
+        def words(holder, allowed, where, switches=()):
             found = {}
             for key, value in holder.items():
                 if key in FORMATS and holder is said:
@@ -289,9 +294,14 @@ def read_build(build):
                                          % (key, package))
                     found[key] = value
                     continue
+                if key in switches:
+                    if not isinstance(value, bool):
+                        raise ValueError('"%s" of %s must be true or false' % (key, package))
+                    found[key] = value
+                    continue
                 if key not in allowed:
                     raise ValueError('"build" of %s has %s%s, which is not a setting there; the settings are %s' % (
-                        package, where, key, ', '.join(sorted(list(allowed) + [ONE_OF]))))
+                        package, where, key, ', '.join(sorted(list(allowed) + list(switches) + [ONE_OF]))))
                 if not isinstance(value, list) or not all(
                         isinstance(word, str) and allowed[key].match(word) for word in value):
                     raise ValueError('"%s" of %s must be a list of %s' % (
@@ -307,10 +317,11 @@ def read_build(build):
                 if not isinstance(section_, dict):
                     raise ValueError('"%s" in the "build" of %s must hold settings' % (name, package))
                 allowed = dict(SETTINGS, **SETTINGS_OF[name])
-                own = words(section_, allowed, name + ': ')
+                own = words(section_, allowed, name + ': ', SWITCHES_OF[name])
                 merged = {key: common.get(key, []) + own.get(key, []) for key in sorted(allowed)}
                 # What is said for one format stands over what is said for all.
                 merged[ONE_OF] = dict(sorted(dict(common.get(ONE_OF, {}), **own.get(ONE_OF, {})).items()))
+                merged.update((key, own.get(key, False)) for key in SWITCHES_OF[name])
                 merged = {key: value for key, value in merged.items() if value}
                 if merged:
                     settings.setdefault(package, {})[name] = merged

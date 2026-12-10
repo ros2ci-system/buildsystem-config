@@ -87,7 +87,9 @@ Parameters:
     flags given to the C and C++ compilers after the platform's own.
     Each is one word that starts with a dash. ``rpm`` may also have
     ``undefine_macros``, the names of RPM macros to undefine before the
-    build. Either may have ``run_with_one_of``, for a package that
+    build, and ``allow_absolute_rpath``, true for a package whose
+    programs or libraries are installed with an absolute run path, which
+    the check of an RPM build otherwise refuses. Either may have ``run_with_one_of``, for a package that
     depends on a group: an object of groups of which one member is enough
     where the package runs, each with the name of the member that is
     preferred. The package is still built with every member.
@@ -169,6 +171,10 @@ class Job:
                 isinstance(name, str) and re.match(r'^[A-Za-z_][A-Za-z0-9_]{2,63}$', name)
                 for name in self.undefine_macros):
             raise Failure('bad_parameters', '"undefine_macros" must be names of RPM macros, for RPM packages',
+                          EXIT_FAILED)
+        self.allow_absolute_rpath = mine.get('allow_absolute_rpath', False) if isinstance(mine, dict) else None
+        if not isinstance(self.allow_absolute_rpath, bool) or (self.allow_absolute_rpath and self.format != 'rpm'):
+            raise Failure('bad_parameters', '"allow_absolute_rpath" must be true or false, for RPM packages',
                           EXIT_FAILED)
         self.run_with_one_of = mine.get('run_with_one_of', {}) if isinstance(mine, dict) else None
         if not isinstance(self.run_with_one_of, dict) or not all(
@@ -894,10 +900,14 @@ class RpmJob(Job):
         """
         if self.run_with_one_of:
             spec = self.with_one_of(spec)
-        if self.compiler_flags or self.undefine_macros:
+        if self.compiler_flags or self.undefine_macros or self.allow_absolute_rpath:
             if spec.count(self.SPEC_BUILD) != 1:
                 raise Failure('packaging_failed', 'the spec file has no place for build settings', EXIT_FAILED)
             lines = ['%%undefine %s\n' % name for name in self.undefine_macros]
+            # The check of run paths after the install refuses one that is
+            # absolute and not a standard directory; 0x0002 lets it pass.
+            if self.allow_absolute_rpath:
+                lines.append('%global __brp_check_rpaths QA_RPATHS=0x0002 %{__brp_check_rpaths}\n')
             flags = ' '.join(self.compiler_flags)
             # As the macros that set the flags do it: what is set already
             # stands, and otherwise the platform's own flags do.
