@@ -57,8 +57,10 @@ package gets, by package name. ``cmake_args`` are arguments given to
 CMake after all others; ``compiler_flags`` are flags given to the C and
 C++ compilers after the platform's own. Either may also stand under
 ``deb`` or ``rpm``, and is then added for packages of that format only.
-This is all there is: a release cannot carry a patch. Each option is one
-word that starts with a dash.
+Each option is one word that starts with a dash. Under ``rpm`` there may
+also be ``undefine_macros``, the names of RPM macros that are undefined
+before the build, such as ``_annotated_build``. This is all there is: a
+release cannot carry a patch.
 
 Parameters of the release check:
 
@@ -116,9 +118,14 @@ TAG = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/+-]*$')
 # makefile and in a spec file, each of which runs a shell: it is one
 # word, with nothing in it that any of the three reads as more.
 OPTION = re.compile(r'^-[A-Za-z0-9_][A-Za-z0-9_.:=+/,@-]*$')
-# The package formats a build setting can be for, and the settings.
+# The name of an RPM macro.
+MACRO = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{2,63}$')
+# The package formats a build setting can be for, the settings there are
+# for every format, and those that only one format has. Each setting is
+# a list of words, and says what a word of it looks like.
 FORMATS = ('deb', 'rpm')
-SETTINGS = ('cmake_args', 'compiler_flags')
+SETTINGS = {'cmake_args': OPTION, 'compiler_flags': OPTION}
+SETTINGS_OF = {'deb': {}, 'rpm': {'undefine_macros': MACRO}}
 COMMIT = re.compile(r'^[0-9a-f]{40}([0-9a-f]{24})?$')
 
 GIT_ENV = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1')
@@ -248,28 +255,31 @@ def read_build(build):
         if not isinstance(package, str) or not NAME.match(package) or not isinstance(said, dict):
             return None, '"build" must name packages, each with its settings'
 
-        def options(holder, where):
+        def words(holder, allowed, where):
             found = {}
             for key, value in holder.items():
                 if key in FORMATS and holder is said:
                     continue
-                if key not in SETTINGS:
-                    raise ValueError('"build" of %s has %s%s, which is not a setting; the settings are %s' % (
-                        package, where, key, ' and '.join(SETTINGS)))
-                if not isinstance(value, list) or not all(isinstance(o, str) and OPTION.match(o) for o in value):
-                    raise ValueError('"%s" of %s must be a list of options, each one word that starts with '
-                                     'a dash' % (key, package))
+                if key not in allowed:
+                    raise ValueError('"build" of %s has %s%s, which is not a setting there; the settings are %s' % (
+                        package, where, key, ', '.join(sorted(allowed))))
+                if not isinstance(value, list) or not all(
+                        isinstance(word, str) and allowed[key].match(word) for word in value):
+                    raise ValueError('"%s" of %s must be a list of %s' % (
+                        key, package, 'macro names' if allowed[key] is MACRO
+                        else 'options, each one word that starts with a dash'))
                 found[key] = value
             return found
 
         try:
-            common = options(said, '')
+            common = words(said, SETTINGS, '')
             for name in FORMATS:
                 section_ = said.get(name, {})
                 if not isinstance(section_, dict):
                     raise ValueError('"%s" in the "build" of %s must hold settings' % (name, package))
-                own = options(section_, name + ': ')
-                merged = {key: common.get(key, []) + own.get(key, []) for key in SETTINGS}
+                allowed = dict(SETTINGS, **SETTINGS_OF[name])
+                own = words(section_, allowed, name + ': ')
+                merged = {key: common.get(key, []) + own.get(key, []) for key in sorted(allowed)}
                 merged = {key: value for key, value in merged.items() if value}
                 if merged:
                     settings.setdefault(package, {})[name] = merged

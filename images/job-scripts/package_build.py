@@ -85,7 +85,9 @@ Parameters:
     package format, ``deb`` or ``rpm``, each with ``cmake_args``,
     arguments given to CMake after all others, and ``compiler_flags``,
     flags given to the C and C++ compilers after the platform's own.
-    Each is one word that starts with a dash.
+    Each is one word that starts with a dash. ``rpm`` may also have
+    ``undefine_macros``, the names of RPM macros to undefine before the
+    build.
 """
 
 import glob
@@ -159,6 +161,12 @@ class Job:
         mine = build.get(self.format, {}) if isinstance(build, dict) else None
         self.cmake_args = mine.get('cmake_args', []) if isinstance(mine, dict) else None
         self.compiler_flags = mine.get('compiler_flags', []) if isinstance(mine, dict) else None
+        self.undefine_macros = mine.get('undefine_macros', []) if isinstance(mine, dict) else None
+        if not isinstance(self.undefine_macros, list) or (self.undefine_macros and self.format != 'rpm') or not all(
+                isinstance(name, str) and re.match(r'^[A-Za-z_][A-Za-z0-9_]{2,63}$', name)
+                for name in self.undefine_macros):
+            raise Failure('bad_parameters', '"undefine_macros" must be names of RPM macros, for RPM packages',
+                          EXIT_FAILED)
         for options in (self.cmake_args, self.compiler_flags):
             # They are written into a makefile or a spec file, which run a
             # shell. One word each, and nothing any of those reads as more.
@@ -809,18 +817,20 @@ class RpmJob(Job):
     def with_settings(self, spec):
         """
         The spec with the build settings of this package's release written
-        in: flags for the compilers where the build starts, and arguments
-        for CMake after the ones every package gets.
+        in: macros undefined and flags for the compilers where the build
+        starts, and arguments for CMake after the ones every package gets.
         """
-        if self.compiler_flags:
+        if self.compiler_flags or self.undefine_macros:
             if spec.count(self.SPEC_BUILD) != 1:
-                raise Failure('packaging_failed', 'the spec file has no place for compiler flags', EXIT_FAILED)
+                raise Failure('packaging_failed', 'the spec file has no place for build settings', EXIT_FAILED)
+            lines = ['%%undefine %s\n' % name for name in self.undefine_macros]
             flags = ' '.join(self.compiler_flags)
             # As the macros that set the flags do it: what is set already
             # stands, and otherwise the platform's own flags do.
-            spec = spec.replace(self.SPEC_BUILD, self.SPEC_BUILD + ''.join(
-                'export %s="${%s:-%%{%s}} %s"\n' % (variable, variable, macro, flags)
-                for variable, macro in (('CFLAGS', 'build_cflags'), ('CXXFLAGS', 'build_cxxflags'))))
+            if flags:
+                lines += ['export %s="${%s:-%%{%s}} %s"\n' % (variable, variable, macro, flags)
+                          for variable, macro in (('CFLAGS', 'build_cflags'), ('CXXFLAGS', 'build_cxxflags'))]
+            spec = spec.replace(self.SPEC_BUILD, self.SPEC_BUILD + ''.join(lines))
         if self.cmake_args:
             if spec.count(self.SPEC_LAST_CMAKE_ARG) != 1:
                 raise Failure('packaging_failed', 'arguments for CMake were given, and the spec file does not '
