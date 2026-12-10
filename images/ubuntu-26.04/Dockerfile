@@ -93,7 +93,7 @@ RUN apt-get update \
         fakeroot \
     && rm -rf /var/lib/apt/lists/*
 RUN /opt/ci/bin/pip install --no-cache-dir --no-deps \
-        https://github.com/ros2ci-test-ros-world/dyndeb/archive/38d5716ce52da0b49d7c7be461d2282209a3c6b8.zip
+        https://github.com/ros2ci-test-ros-world/dyndeb/archive/aa4b19497057f9cf79b8677a2eda02d787cddbe9.zip
 
 # rosdoc2, for the target that also builds the documentation. It is
 # packaged in the ROS repository above, with doxygen and Sphinx.
