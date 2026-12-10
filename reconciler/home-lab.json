@@ -1,7 +1,7 @@
 {
   "rosdistro": "rolling",
   "rosdistro_repository": "https://github.com/ros2ci-test-ros-world/rosdistro.git",
-  "rosdistro_branch": "m12",
+  "rosdistro_branch": "main",
   "rosdistro_files": "https://raw.githubusercontent.com/ros2ci-test-ros-world/rosdistro",
   "poll_seconds": 60,
   "build_retries": 2,
