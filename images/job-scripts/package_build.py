@@ -87,7 +87,10 @@ Parameters:
     flags given to the C and C++ compilers after the platform's own.
     Each is one word that starts with a dash. ``rpm`` may also have
     ``undefine_macros``, the names of RPM macros to undefine before the
-    build.
+    build. Either may have ``run_with_one_of``, for a package that
+    depends on a group: an object of groups of which one member is enough
+    where the package runs, each with the name of the member that is
+    preferred. The package is still built with every member.
 """
 
 import glob
@@ -167,6 +170,11 @@ class Job:
                 for name in self.undefine_macros):
             raise Failure('bad_parameters', '"undefine_macros" must be names of RPM macros, for RPM packages',
                           EXIT_FAILED)
+        self.run_with_one_of = mine.get('run_with_one_of', {}) if isinstance(mine, dict) else None
+        if not isinstance(self.run_with_one_of, dict) or not all(
+                isinstance(name, str) and re.match(r'^[A-Za-z0-9][A-Za-z0-9_-]*$', name)
+                for pair in self.run_with_one_of.items() for name in pair):
+            raise Failure('bad_parameters', '"run_with_one_of" must name groups, each with a member', EXIT_FAILED)
         for options in (self.cmake_args, self.compiler_flags):
             # They are written into a makefile or a spec file, which run a
             # shell. One word each, and nothing any of those reads as more.
@@ -616,6 +624,8 @@ class DebJob(Job):
             command.append('--cmake-arg=' + argument)
         for flag in self.compiler_flags:
             command.append('--compiler-flag=' + flag)
+        for group, member in sorted(self.run_with_one_of.items()):
+            command.append('--run-with-one-of=%s=%s' % (group, member))
         code = run(command + [self.tree], env=self.env, watch=watch)
         if code == 3:
             self.warnings.extend(unresolved)
@@ -814,12 +824,76 @@ class RpmJob(Job):
     SPEC_BUILD = '\n%build\n'
     SPEC_LAST_CMAKE_ARG = '    -DSETUPTOOLS_DEB_LAYOUT=OFF \\\n'
 
+    # Where a spec written by bloom takes a line that holds for the whole
+    # package, for its devel package and for its runtime package.
+    SPEC_WHOLE = "%global normalized_pkg_name %{lua:return (string.gsub(rpm.expand('%{pkg_name}'), '_', '-'))}\n"
+    SPEC_DEVEL = 'Requires:       %{name}-runtime%{?_isa} = %{version}-%{release}\n'
+    SPEC_RUNTIME = '%package runtime\nRelease:        %{release}\nSummary:        %{summary}\n'
+
+    def group_members(self):
+        """
+        The groups this package depends on, each with its other members
+        among the packages the job was told the distribution holds, which
+        are the ones built for this target.
+        """
+        from catkin_pkg.package import parse_package
+
+        if self.distribution is None:
+            raise Failure('bad_parameters', 'a build with "run_with_one_of" needs "distribution", to know the '
+                                            'members of a group', EXIT_FAILED)
+        package = parse_package(os.path.join(self.tree, 'package.xml'))
+        package.evaluate_conditions({'ROS_VERSION': '2', 'ROS_PYTHON_VERSION': '3', 'ROS_DISTRO': self.rosdistro,
+                                     'DISABLE_GROUPS_WORKAROUND': '1'})
+        groups = {group.name: [] for group in package.group_depends if group.evaluated_condition is not False}
+        for release in self.distribution:
+            for name, memberships in sorted((release.get('groups') or {}).items()):
+                for group in memberships:
+                    if group in groups and name != self.package and name in release['packages']:
+                        groups[group].append(name)
+        return {group: sorted(set(members)) for group, members in groups.items()}
+
+    def with_one_of(self, spec):
+        """
+        The spec of a package of whose groups one member is enough where it
+        runs. bloom's macros would have each package require every member
+        of every group. That is turned off for where the package runs; it
+        stays on for the build. In its place the runtime and devel
+        packages require a member of each such group, whichever it is,
+        and suggest the preferred one, and require every member of the
+        package's other groups as before.
+        """
+        groups = self.group_members()
+        for group in sorted(set(self.run_with_one_of) - set(groups)):
+            raise Failure('packaging_failed', 'one member of the group %s was said to be enough, and the package '
+                                              'does not depend on that group' % group, EXIT_FAILED)
+        runtime, devel = [], []
+        for group, members in sorted(groups.items()):
+            if group not in self.run_with_one_of:
+                for member in members:
+                    runtime.append('Requires:       ros-%%{ros_distro}(%s)\n' % member)
+                    devel.append('Requires:       ros-%%{ros_distro}(%s)(devel)\n' % member)
+            elif members:
+                runtime.append('Requires:       ros-%%{ros_distro}(%s)(member)\n' % group)
+                devel.append('Requires:       ros-%%{ros_distro}(%s)(devel)(member)\n' % group)
+                if self.run_with_one_of[group] in members:
+                    runtime.append('Suggests:       ros-%%{ros_distro}(%s)\n' % self.run_with_one_of[group])
+                    devel.append('Suggests:       ros-%%{ros_distro}(%s)(devel)\n' % self.run_with_one_of[group])
+        for anchor, lines in ((self.SPEC_WHOLE, ['%global _bloom_disable_groups 1\n']),
+                              (self.SPEC_DEVEL, devel), (self.SPEC_RUNTIME, runtime)):
+            if spec.count(anchor) != 1:
+                raise Failure('packaging_failed', 'the spec file has no place for what the package requires of '
+                                                  'its groups', EXIT_FAILED)
+            spec = spec.replace(anchor, anchor + ''.join(lines))
+        return spec
+
     def with_settings(self, spec):
         """
         The spec with the build settings of this package's release written
         in: macros undefined and flags for the compilers where the build
         starts, and arguments for CMake after the ones every package gets.
         """
+        if self.run_with_one_of:
+            spec = self.with_one_of(spec)
         if self.compiler_flags or self.undefine_macros:
             if spec.count(self.SPEC_BUILD) != 1:
                 raise Failure('packaging_failed', 'the spec file has no place for build settings', EXIT_FAILED)

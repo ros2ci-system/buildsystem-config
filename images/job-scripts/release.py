@@ -59,7 +59,19 @@ C++ compilers after the platform's own. Either may also stand under
 ``deb`` or ``rpm``, and is then added for packages of that format only.
 Each option is one word that starts with a dash. Under ``rpm`` there may
 also be ``undefine_macros``, the names of RPM macros that are undefined
-before the build, such as ``_annotated_build``. This is all there is: a
+before the build, such as ``_annotated_build``.
+
+``run_with_one_of`` is for a package that depends on a group. Such a
+package is built and run with every member of the group that is built
+for a target. ``run_with_one_of`` names groups of which one member is
+enough where the package runs, each with the member that is preferred::
+
+        build:
+          rmw_implementation:
+            run_with_one_of:
+              rmw_implementation_packages: rmw_fastrtps_cpp
+
+The package is still built with every member. This is all there is: a
 release cannot carry a patch.
 
 Parameters of the release check:
@@ -126,6 +138,8 @@ MACRO = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{2,63}$')
 FORMATS = ('deb', 'rpm')
 SETTINGS = {'cmake_args': OPTION, 'compiler_flags': OPTION}
 SETTINGS_OF = {'deb': {}, 'rpm': {'undefine_macros': MACRO}}
+# The setting that is not a list of words: groups, each with a member.
+ONE_OF = 'run_with_one_of'
 COMMIT = re.compile(r'^[0-9a-f]{40}([0-9a-f]{24})?$')
 
 GIT_ENV = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1')
@@ -219,8 +233,11 @@ def find_packages(directory):
         path = os.path.relpath(where, directory)
         try:
             parsed = parse_package(os.path.join(where, 'package.xml'))
+            # Groups are resolved, so a package does not also get the
+            # dependencies its manifest lists for tools that cannot.
             parsed.evaluate_conditions({'ROS_VERSION': '2', 'ROS_PYTHON_VERSION': '3',
-                                        'ROS_DISTRO': os.environ.get('ROS_DISTRO', '')})
+                                        'ROS_DISTRO': os.environ.get('ROS_DISTRO', ''),
+                                        'DISABLE_GROUPS_WORKAROUND': '1'})
             parsed.validate()
         except (InvalidPackage, ValueError, OSError) as e:
             problems.append('%s/package.xml is not valid: %s' % (path, ' '.join(str(e).split())))
@@ -230,6 +247,10 @@ def find_packages(directory):
                       'test_depends': test_only_keys(parsed),
                       'groups': sorted(group.name for group in parsed.member_of_groups
                                        if group.evaluated_condition is not False),
+                      # The groups it depends on: it is built and run with
+                      # whichever members of each are built for a target.
+                      'group_depends': sorted({group.name for group in parsed.group_depends
+                                               if group.evaluated_condition is not False}),
                       'parsed': parsed})
     return found, problems
 
@@ -245,8 +266,9 @@ def read_build(build):
 
     The settings are by package name and then by package format, with what
     was said for every format added to each: ``{package: {format:
-    {setting: [options]}}}``. Nothing that is empty is kept, so two
-    entries that mean the same build give the same settings.
+    {setting: [options]}}}``, and ``run_with_one_of`` a dict of groups to
+    members. Nothing that is empty is kept, so two entries that mean the
+    same build give the same settings.
     """
     if not isinstance(build, dict):
         return None, '"build" must name packages, each with its settings'
@@ -260,9 +282,16 @@ def read_build(build):
             for key, value in holder.items():
                 if key in FORMATS and holder is said:
                     continue
+                if key == ONE_OF:
+                    if not isinstance(value, dict) or not all(
+                            isinstance(name, str) and NAME.match(name) for pair in value.items() for name in pair):
+                        raise ValueError('"%s" of %s must name groups, each with the member that is preferred'
+                                         % (key, package))
+                    found[key] = value
+                    continue
                 if key not in allowed:
                     raise ValueError('"build" of %s has %s%s, which is not a setting there; the settings are %s' % (
-                        package, where, key, ', '.join(sorted(allowed))))
+                        package, where, key, ', '.join(sorted(list(allowed) + [ONE_OF]))))
                 if not isinstance(value, list) or not all(
                         isinstance(word, str) and allowed[key].match(word) for word in value):
                     raise ValueError('"%s" of %s must be a list of %s' % (
@@ -280,6 +309,8 @@ def read_build(build):
                 allowed = dict(SETTINGS, **SETTINGS_OF[name])
                 own = words(section_, allowed, name + ': ')
                 merged = {key: common.get(key, []) + own.get(key, []) for key in sorted(allowed)}
+                # What is said for one format stands over what is said for all.
+                merged[ONE_OF] = dict(sorted(dict(common.get(ONE_OF, {}), **own.get(ONE_OF, {})).items()))
                 merged = {key: value for key, value in merged.items() if value}
                 if merged:
                     settings.setdefault(package, {})[name] = merged
@@ -335,6 +366,11 @@ def with_build(kept, build):
         elif names[name]['build_type'] not in ('cmake', 'ament_cmake') and any(
                 'cmake_args' in settings for settings in by_format.values()):
             problems.append(('it has arguments for CMake, and it is not built with CMake', name))
+        else:
+            for group in sorted({group for settings in by_format.values() for group in settings.get(ONE_OF, {})}
+                                - set(names[name]['group_depends'])):
+                problems.append(('one member of the group %s is said to be enough for it, and it does not '
+                                 'depend on that group' % group, name))
     packages = []
     for package in kept:
         one = described(package)
@@ -477,11 +513,15 @@ def release_check(params):
         # and so may the build settings: the tarball stays the same, and
         # only what is built from it, or how, changes. The release is then
         # read again, at the archived commit.
+        # So is a release whose record is from before groups were
+        # recorded.
         reread = bool(known) and (
             sorted(known.get('skipped', [])) != release['skip']
+            or any('group_depends' not in p for p in known['packages'])
             or {p['name']: p['build'] for p in known['packages'] if p.get('build')} != release['build'])
         if reread and commit != known['commit']:
-            problem(name, 'the packages to skip or the build settings changed, but tag %s no longer names '
+            problem(name, 'the release has to be read again, because the packages to skip or the build '
+                          'settings changed or its record is an old one, but tag %s no longer names '
                           'the archived commit %s' % (release['tag'], known['commit']))
         if known and not reread:
             # Already archived: builds read the archive, whatever upstream
@@ -544,6 +584,20 @@ def release_check(params):
         print('%s %s: tag %s is commit %s, %d packages%s.' % (
             name, release['version'], release['tag'], commit, len(kept),
             '' if record['state'] == 'new' else ', with problems'))
+
+    # The member that is preferred of a group has to be one of its members.
+    members = {}
+    for record in releases:
+        for package in record['packages']:
+            for group in package.get('groups', []):
+                members.setdefault(group, set()).add(package['name'])
+    for record in releases:
+        for package in record['packages']:
+            for settings in package.get('build', {}).values():
+                for group, member in sorted(settings.get(ONE_OF, {}).items()):
+                    if member not in members.get(group, ()):
+                        problem(record['repository'], '%s is to be preferred of the group %s, and is not a '
+                                                      'member of it' % (member, group), package['name'])
 
     section('Resolve rosdep keys')
     # A key is another released package, or it has a rule on the target.
