@@ -41,11 +41,24 @@ A release entry in the distribution file::
           release: '{version}'
         skip:
         - ament_cmake_some_test_package
+        build:
+          ament_cmake_core:
+            cmake_args: [-DSOME_OPTION=ON]
+            rpm:
+              compiler_flags: ['-Wp,-U_FORTIFY_SOURCE']
 
 ``url`` is the source repository. ``version`` is the version every
 package in it has. ``tags.release`` says how the tag is named; without
 it the tag is the version. ``skip`` names packages that are not
 released. The packages are not listed: they are found in the source.
+
+``build`` says how the build of a package differs from the build every
+package gets, by package name. ``cmake_args`` are arguments given to
+CMake after all others; ``compiler_flags`` are flags given to the C and
+C++ compilers after the platform's own. Either may also stand under
+``deb`` or ``rpm``, and is then added for packages of that format only.
+This is all there is: a release cannot carry a patch. Each option is one
+word that starts with a dash.
 
 Parameters of the release check:
 
@@ -59,7 +72,8 @@ Parameters of the release check:
 ``archived``
     What the source archive already holds: a list of objects with
     ``repository``, ``version``, ``url``, ``tag``, ``commit``, ``packages``
-    and ``skipped``.
+    and ``skipped``. A package among ``packages`` has ``build`` if its
+    build is not the usual one.
 ``targets``
     The targets to resolve keys for: a list of objects with ``os``,
     ``version``, ``required`` and ``skip_keys``, the keys that builds for
@@ -67,8 +81,8 @@ Parameters of the release check:
     distribution file names, all required.
 
 Parameters of the source archive job: ``rosdistro``, ``rosdistro_url``,
-and ``repository``, ``url``, ``version``, ``tag``, ``commit`` and
-``skip`` as the release check reported them.
+and ``repository``, ``url``, ``version``, ``tag``, ``commit``,
+``skip`` and ``build`` as the release check reported them.
 """
 
 import hashlib
@@ -98,6 +112,13 @@ VERSION = re.compile(r'^[0-9][0-9A-Za-z.+~]*$')
 # transport.
 URL = re.compile(r'^https://[A-Za-z0-9][A-Za-z0-9._~/-]*$')
 TAG = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/+-]*$')
+# An argument for CMake or a flag for the compilers. It ends up in a
+# makefile and in a spec file, each of which runs a shell: it is one
+# word, with nothing in it that any of the three reads as more.
+OPTION = re.compile(r'^-[A-Za-z0-9_][A-Za-z0-9_.:=+/,@-]*$')
+# The package formats a build setting can be for, and the settings.
+FORMATS = ('deb', 'rpm')
+SETTINGS = ('cmake_args', 'compiler_flags')
 COMMIT = re.compile(r'^[0-9a-f]{40}([0-9a-f]{24})?$')
 
 GIT_ENV = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1')
@@ -211,6 +232,52 @@ def described(package):
     return {key: value for key, value in package.items() if key != 'parsed'}
 
 
+def read_build(build):
+    """
+    The ``build`` of a release entry: (settings, problem).
+
+    The settings are by package name and then by package format, with what
+    was said for every format added to each: ``{package: {format:
+    {setting: [options]}}}``. Nothing that is empty is kept, so two
+    entries that mean the same build give the same settings.
+    """
+    if not isinstance(build, dict):
+        return None, '"build" must name packages, each with its settings'
+    settings = {}
+    for package, said in sorted(build.items()):
+        if not isinstance(package, str) or not NAME.match(package) or not isinstance(said, dict):
+            return None, '"build" must name packages, each with its settings'
+
+        def options(holder, where):
+            found = {}
+            for key, value in holder.items():
+                if key in FORMATS and holder is said:
+                    continue
+                if key not in SETTINGS:
+                    raise ValueError('"build" of %s has %s%s, which is not a setting; the settings are %s' % (
+                        package, where, key, ' and '.join(SETTINGS)))
+                if not isinstance(value, list) or not all(isinstance(o, str) and OPTION.match(o) for o in value):
+                    raise ValueError('"%s" of %s must be a list of options, each one word that starts with '
+                                     'a dash' % (key, package))
+                found[key] = value
+            return found
+
+        try:
+            common = options(said, '')
+            for name in FORMATS:
+                section_ = said.get(name, {})
+                if not isinstance(section_, dict):
+                    raise ValueError('"%s" in the "build" of %s must hold settings' % (name, package))
+                own = options(section_, name + ': ')
+                merged = {key: common.get(key, []) + own.get(key, []) for key in SETTINGS}
+                merged = {key: value for key, value in merged.items() if value}
+                if merged:
+                    settings.setdefault(package, {})[name] = merged
+        except ValueError as e:
+            return None, str(e)
+    return settings, None
+
+
 def read_release(name, entry):
     """
     One release entry of the distribution file: (release, problem).
@@ -237,8 +304,34 @@ def read_release(name, entry):
     listed = release.get('packages')
     if listed is not None and (not isinstance(listed, list) or not all(isinstance(item, str) for item in listed)):
         return None, '"packages" must be a list of package names'
+    build, message = read_build(release.get('build', {}))
+    if message:
+        return None, message
     return {'repository': name, 'url': url, 'version': version, 'tag': tag, 'skip': sorted(skip),
-            'listed': listed}, None
+            'listed': listed, 'build': build}, None
+
+
+def with_build(kept, build):
+    """
+    The descriptions of a release's packages, each with its build settings
+    if it has any, and what is wrong with the settings: (packages, problems
+    as (message, package)).
+    """
+    problems = []
+    names = {package['name']: package for package in kept}
+    for name, by_format in sorted(build.items()):
+        if name not in names:
+            problems.append(('it has build settings, but the release has no such package', name))
+        elif names[name]['build_type'] not in ('cmake', 'ament_cmake') and any(
+                'cmake_args' in settings for settings in by_format.values()):
+            problems.append(('it has arguments for CMake, and it is not built with CMake', name))
+    packages = []
+    for package in kept:
+        one = described(package)
+        if package['name'] in build:
+            one['build'] = build[package['name']]
+        packages.append(one)
+    return packages, problems
 
 
 def load_distribution(rosdistro_url, rosdistro):
@@ -370,13 +463,16 @@ def release_check(params):
         known = archived.get((name, release['version']))
         record = dict(release, commit=commit, packages=[], skipped=[])
         releases.append(record)
-        # The list of packages to skip may change for an archived release:
-        # the tarball stays the same, and only what is built from it
-        # changes. The release is then read again, at the archived commit.
-        reread = bool(known) and sorted(known.get('skipped', [])) != release['skip']
+        # The list of packages to skip may change for an archived release,
+        # and so may the build settings: the tarball stays the same, and
+        # only what is built from it, or how, changes. The release is then
+        # read again, at the archived commit.
+        reread = bool(known) and (
+            sorted(known.get('skipped', [])) != release['skip']
+            or {p['name']: p['build'] for p in known['packages'] if p.get('build')} != release['build'])
         if reread and commit != known['commit']:
-            problem(name, 'the list of packages to skip changed, but tag %s no longer names the archived '
-                          'commit %s' % (release['tag'], known['commit']))
+            problem(name, 'the packages to skip or the build settings changed, but tag %s no longer names '
+                          'the archived commit %s' % (release['tag'], known['commit']))
         if known and not reread:
             # Already archived: builds read the archive, whatever upstream
             # does. What is worth knowing is whether the tag still says
@@ -428,7 +524,9 @@ def release_check(params):
         if release['listed'] is not None and sorted(release['listed']) != sorted(p['name'] for p in kept):
             problem(name, '"packages" lists %s, and the source holds %s' % (
                 ', '.join(sorted(release['listed'])) or 'nothing', ', '.join(sorted(p['name'] for p in kept))))
-        record['packages'] = [described(package) for package in kept]
+        record['packages'], wrong = with_build(kept, release['build'])
+        for message, package in wrong:
+            problem(name, message, package)
         record['skipped'] = release['skip']
         checked[name] = kept
         if all(p['repository'] != name for p in problems):
@@ -446,8 +544,12 @@ def release_check(params):
             if other != record['repository']:
                 problem(record['repository'], 'repository %s releases a package of this name too' % other,
                         package['name'])
-    warnings = []
-    if checked:
+    warnings, unsupported = [], []
+    # Where a target need not build every package, the rules decide what
+    # it builds, and the rules can change with no release changing. So
+    # for such a target every release is looked at, each time.
+    lenient = any(not t.get('required', True) for t in targets)
+    if checked or lenient:
         # rosdep is given a distribution file written from what was found
         # above, with every release's packages in it. The rosdistro's own
         # file does not list packages, and an entry in it that is wrong
@@ -462,20 +564,30 @@ def release_check(params):
         fetch_rules(rosdistro_url, rosdistro, rules, env)
         resolvers = [Target(rosdistro, t['os'], t['version'], t.get('required', True), t.get('skip_keys', ()))
                      for t in targets]
-        for name, packages in sorted(checked.items()):
-            for package in packages:
-                for key in package['depends'] + package['test_depends']:
-                    if key in released:
-                        continue
-                    for target in resolvers:
-                        why = target.problem_with(key)
-                        if not why:
+        for record in sorted(releases, key=lambda record: record['repository']):
+            name, new = record['repository'], record['repository'] in checked
+            for package in record['packages']:
+                for kind in ('depends', 'test_depends'):
+                    for key in package.get(kind, []):
+                        if key in released:
                             continue
-                        message = 'the key %s does not resolve on %s: %s' % (key, target.label, why)
-                        if target.required:
-                            problem(name, message, package['name'])
-                        else:
-                            warnings.append('%s (%s): %s' % (name, package['name'], message))
+                        for target in resolvers:
+                            # A target that must build everything is asked
+                            # about a release when the release comes in.
+                            if target.required and not new:
+                                continue
+                            why = target.problem_with(key)
+                            if not why:
+                                continue
+                            message = 'the key %s does not resolve on %s: %s' % (key, target.label, why)
+                            if target.required:
+                                problem(name, message, package['name'])
+                            else:
+                                unsupported.append({
+                                    'repository': name, 'package': package['name'], 'os': target.os_name,
+                                    'version': target.os_version, 'key': key, 'why': why,
+                                    'test_only': kind == 'test_depends'})
+                                print('UNSUPPORTED %s (%s): %s' % (name, package['name'], message), flush=True)
         # A problem found here takes the release back out.
         for record in releases:
             if record['state'] == 'new' and any(p['repository'] == record['repository'] for p in problems):
@@ -494,6 +606,7 @@ def release_check(params):
         'problems': problems,
         'moved_tags': moved,
         'warnings': warnings,
+        'unsupported': unsupported,
     }, ('release_check_failed', '%d problems' % len(problems)) if problems else None
 
 
@@ -502,7 +615,8 @@ def source_archive(params):
     os.environ['ROS_DISTRO'] = rosdistro
     release, message = read_release(params.get('repository'), {'release': {
         'url': params.get('url'), 'version': params.get('version'),
-        'tags': {'release': '{version}'}, 'skip': params.get('skip', [])}})
+        'tags': {'release': '{version}'}, 'skip': params.get('skip', []),
+        'build': params.get('build', {})}})
     tag, commit = params.get('tag', ''), params.get('commit', '')
     if message or not release or not TAG.match(tag) or '..' in tag or not COMMIT.match(commit):
         raise Failure('bad_parameters', message or 'the release is not described properly', EXIT_FAILED)
@@ -520,6 +634,10 @@ def source_archive(params):
     wrong = [p['name'] for p in kept if p['version'] != version]
     if invalid or wrong or not kept:
         raise Failure('bad_source', '; '.join(invalid) or 'the packages do not all have version %s' % version,
+                      EXIT_FAILED)
+    packages, wrong = with_build(kept, release['build'])
+    if wrong:
+        raise Failure('bad_parameters', '; '.join('%s: %s' % (package, message) for message, package in wrong),
                       EXIT_FAILED)
     for package in kept:
         print('%s %s (%s) in %s' % (package['name'], package['version'], package['build_type'], package['path']))
@@ -549,7 +667,7 @@ def source_archive(params):
         'commit': commit,
         'sha256': digest.hexdigest(),
         'size': os.path.getsize(tarball),
-        'packages': [described(package) for package in kept],
+        'packages': packages,
         'skipped': release['skip'],
     }
     with open(os.path.join(OUT_DIR, 'record.json'), 'w') as f:

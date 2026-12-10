@@ -1,7 +1,7 @@
 {
   "rosdistro": "rolling",
   "rosdistro_repository": "https://github.com/ros2ci-test-ros-world/rosdistro.git",
-  "rosdistro_branch": "m10",
+  "rosdistro_branch": "m12",
   "rosdistro_files": "https://raw.githubusercontent.com/ros2ci-test-ros-world/rosdistro",
   "poll_seconds": 60,
   "build_retries": 2,
@@ -74,7 +74,8 @@
         ],
         "parameters": {},
         "timeout_seconds": 3600
-      }
+      },
+      "docs": true
     },
     {
       "pool": "release",
@@ -88,7 +89,8 @@
         "version": "10"
       },
       "skip_keys": [
-        "pydocstyle"
+        "pydocstyle",
+        "rti-connext-dds-7.7.0"
       ],
       "names": [
         "ros-rolling-{name}",

@@ -93,7 +93,13 @@ RUN apt-get update \
         fakeroot \
     && rm -rf /var/lib/apt/lists/*
 RUN /opt/ci/bin/pip install --no-cache-dir --no-deps \
-        https://github.com/ros2ci-test-ros-world/dyndeb/archive/478ed1a115916e4e0f01f6fce03aa2e9a71f2092.zip
+        https://github.com/ros2ci-test-ros-world/dyndeb/archive/38d5716ce52da0b49d7c7be461d2282209a3c6b8.zip
+
+# rosdoc2, for the target that also builds the documentation. It is
+# packaged in the ROS repository above, with doxygen and Sphinx.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3-rosdoc2 \
+    && rm -rf /var/lib/apt/lists/*
 
 # The job scripts: what runs in the container for each kind of job. Last,
 # because they change most often and everything above stays cached.

@@ -79,6 +79,13 @@ Parameters:
     ``key``, the public key its index is signed with, as armored text.
 ``test``
     Whether to run the package's tests. Default true.
+``build``
+    How this package's build differs from the build every package gets,
+    as its release entry in the rosdistro declares it: an object by
+    package format, ``deb`` or ``rpm``, each with ``cmake_args``,
+    arguments given to CMake after all others, and ``compiler_flags``,
+    flags given to the C and C++ compilers after the platform's own.
+    Each is one word that starts with a dash.
 """
 
 import glob
@@ -145,8 +152,21 @@ class Job:
         self.skip_keys = params.get('skip_keys', [])
         self.revision = str(params.get('revision', 1))
         self.test = params.get('test', True)
+        self.docs = params.get('docs', False) is True
         self.repositories = params.get('repositories', [])
         self.distribution = params.get('distribution')
+        build = params.get('build', {})
+        mine = build.get(self.format, {}) if isinstance(build, dict) else None
+        self.cmake_args = mine.get('cmake_args', []) if isinstance(mine, dict) else None
+        self.compiler_flags = mine.get('compiler_flags', []) if isinstance(mine, dict) else None
+        for options in (self.cmake_args, self.compiler_flags):
+            # They are written into a makefile or a spec file, which run a
+            # shell. One word each, and nothing any of those reads as more.
+            if not isinstance(options, list) or not all(
+                    isinstance(option, str) and re.match(r'^-[A-Za-z0-9_][A-Za-z0-9_.:=+/,@-]*$', option)
+                    for option in options):
+                raise Failure('bad_parameters', '"build" must hold options by package format, each one word '
+                                                'that starts with a dash', EXIT_FAILED)
         if not re.match(r'^[a-z][a-z0-9_]*$', self.package):
             raise Failure('bad_parameters', '"package" must be the name of a ROS package', EXIT_FAILED)
         if not re.match(r'^[a-z][a-z0-9_]*$', self.rosdistro):
@@ -204,6 +224,8 @@ class Job:
             'ROSDISTRO_INDEX_URL': self.rosdistro_url + '/index-v4.yaml',
             'DEBIAN_FRONTEND': 'noninteractive',
             'PYTHONUNBUFFERED': '1',
+            # Installing RTI Connext asks whether its license is accepted.
+            'RTI_NC_LICENSE_ACCEPTED': 'yes',
         })
 
     def build_env(self):
@@ -421,6 +443,62 @@ class Job:
     def gather_test_results(self):
         """Bring results the build left elsewhere to the results directory."""
 
+    def install_built(self):
+        """Install the packages that were just built. Returns whether it worked."""
+        return False
+
+    def build_docs(self):
+        """
+        Run rosdoc2 against the package that was just built.
+
+        The package is installed first, so that what rosdoc2 imports and
+        includes is what was built. The pages go to the job's outputs as
+        one tar file. Nothing here fails the build: a package without
+        documentation is still a package, and the results say why.
+        """
+        def gave_up(why):
+            self.warnings.append('no documentation: %s' % why)
+            print('No documentation: %s' % why, flush=True)
+
+        # rosdoc2 is called as a module of the system's Python. Its own
+        # command checks the versions of everything it was packaged with
+        # before it starts, and on Ubuntu 26.04 that check fails for a
+        # package rosdoc2 runs with all the same.
+        python = '/usr/bin/python3'
+        if run([python, '-c', 'import rosdoc2.main'], env=self.build_env()) != 0:
+            return gave_up('this image has no rosdoc2')
+        if not self.install_built():
+            return gave_up('the built packages could not be installed')
+        work = os.path.join(BUILD_DIR, 'docs')
+        setup = '/opt/ros/%s/setup.sh' % self.rosdistro
+        os.makedirs(work, exist_ok=True)
+        install = '/opt/ros/%s' % self.rosdistro
+        if not os.path.isdir(install):
+            return gave_up('the built packages left no %s' % install)
+        command = ('%s -c "import sys; from rosdoc2.main import main; sys.argv[0] = \'rosdoc2\'; sys.exit(main())" '
+                   'build --package-path "%s" --install-directory "%s" '
+                   '--cross-reference-directory "%s/cross_reference" --output-directory "%s/output"'
+                   % (python, self.tree, install, work, work))
+        if os.path.exists(setup):
+            command = '. "%s" && %s' % (setup, command)
+        if run(None, cwd=work, env=self.build_env(), shell_string=command) != 0:
+            return gave_up('rosdoc2 failed')
+        pages = os.path.join(work, 'output', self.package)
+        if not os.path.isfile(os.path.join(pages, 'index.html')):
+            return gave_up('rosdoc2 left no index.html')
+        target = os.path.join(OUT_DIR, 'docs', self.package + '.tar')
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        # Made the same way every time, and with nothing but plain files.
+        code = run(None, cwd=pages, env=self.env, shell_string=(
+            'tar --sort=name --owner=0 --group=0 --numeric-owner --mode=u+rw,go+r-w '
+            '--mtime=@0 -cf "%s" .' % target))
+        if code != 0:
+            return gave_up('the pages could not be put in a tar file')
+        files = sum(len(names) for _, _, names in os.walk(pages))
+        self.artifacts.append({'name': 'docs/' + os.path.basename(target),
+                               'bytes': os.path.getsize(target), 'sha256': sha256_of(target)})
+        print('Documentation: %d files, %d bytes.' % (files, os.path.getsize(target)))
+
     # -- the whole job -----------------------------------------------
 
     def main(self):
@@ -433,6 +511,8 @@ class Job:
             self.stage('Install build dependencies', self.install_build_dependencies)
             self.stage('Build', self.build)
             self.stage('Collect', self.collect)
+            if self.docs:
+                self.stage('Build the documentation', self.build_docs)
         except Failure as failure:
             status, message, code = failure.status, str(failure), failure.code
         self.write_results(status, message)
@@ -523,8 +603,12 @@ class DebJob(Job):
                 listing[0] = 'do not resolve to a package' in line
 
         listing = [False]
-        code = run(['dyndeb-generate', '--rosdistro', self.rosdistro, '--revision', self.revision, self.tree],
-                   env=self.env, watch=watch)
+        command = ['dyndeb-generate', '--rosdistro', self.rosdistro, '--revision', self.revision]
+        for argument in self.cmake_args:
+            command.append('--cmake-arg=' + argument)
+        for flag in self.compiler_flags:
+            command.append('--compiler-flag=' + flag)
+        code = run(command + [self.tree], env=self.env, watch=watch)
         if code == 3:
             self.warnings.extend(unresolved)
             raise Failure('unresolved_dependencies', 'some rosdep keys do not resolve on this target', EXIT_FAILED)
@@ -590,6 +674,11 @@ class DebJob(Job):
 
     def package_files(self):
         return sorted({path for pattern in self.patterns for path in glob.glob(os.path.join(BUILD_DIR, pattern))})
+
+    def install_built(self):
+        built = [path for path in self.package_files() if path.endswith('.deb')]
+        return bool(built) and run(['apt-get', 'install', '-y', '--no-install-recommends'] + built,
+                                   env=self.env) == 0
 
     def is_binary_package(self, name):
         return name.endswith('.deb')
@@ -687,7 +776,10 @@ class RpmJob(Job):
         rendered = os.path.join(scratch, 'rpm', 'template.spec')
         if code != 0 or not os.path.isfile(rendered):
             raise Failure('packaging_failed', 'the spec file could not be generated', EXIT_FAILED)
-        shutil.copy(rendered, self.spec)
+        with open(rendered) as f:
+            spec = f.read()
+        with open(self.spec, 'w') as f:
+            f.write(self.with_settings(spec))
         print('\n----- %s' % os.path.basename(self.spec))
         with open(self.spec) as f:
             sys.stdout.write(f.read())
@@ -708,6 +800,34 @@ class RpmJob(Job):
             if last:
                 self.warnings.append(last[-1].strip())
             raise Failure('unresolved_dependencies', 'some rosdep keys do not resolve on this target', EXIT_FAILED)
+
+    # Where the build of a spec written by bloom starts, and the last
+    # argument its template gives CMake before the one about tests.
+    SPEC_BUILD = '\n%build\n'
+    SPEC_LAST_CMAKE_ARG = '    -DSETUPTOOLS_DEB_LAYOUT=OFF \\\n'
+
+    def with_settings(self, spec):
+        """
+        The spec with the build settings of this package's release written
+        in: flags for the compilers where the build starts, and arguments
+        for CMake after the ones every package gets.
+        """
+        if self.compiler_flags:
+            if spec.count(self.SPEC_BUILD) != 1:
+                raise Failure('packaging_failed', 'the spec file has no place for compiler flags', EXIT_FAILED)
+            flags = ' '.join(self.compiler_flags)
+            # As the macros that set the flags do it: what is set already
+            # stands, and otherwise the platform's own flags do.
+            spec = spec.replace(self.SPEC_BUILD, self.SPEC_BUILD + ''.join(
+                'export %s="${%s:-%%{%s}} %s"\n' % (variable, variable, macro, flags)
+                for variable, macro in (('CFLAGS', 'build_cflags'), ('CXXFLAGS', 'build_cxxflags'))))
+        if self.cmake_args:
+            if spec.count(self.SPEC_LAST_CMAKE_ARG) != 1:
+                raise Failure('packaging_failed', 'arguments for CMake were given, and the spec file does not '
+                                                  'run CMake', EXIT_FAILED)
+            spec = spec.replace(self.SPEC_LAST_CMAKE_ARG, self.SPEC_LAST_CMAKE_ARG + ''.join(
+                '    %s \\\n' % argument for argument in self.cmake_args))
+        return spec
 
     def builddep(self, what):
         unknown = []
