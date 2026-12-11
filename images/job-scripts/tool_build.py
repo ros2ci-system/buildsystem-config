@@ -34,6 +34,13 @@ and against the name, version and architecture it is said to hold, and
 hands the files over unchanged, described for a repository as built
 packages are.
 
+**A tool with a spec** is built as an RPM. The project has no packaging
+for one of its own, so the spec is kept in the rosdistro and comes as a
+parameter. The job runs ``rpmbuild`` on it with the source tarball as
+its one source, which leaves one package for every architecture and its
+source package. This needs an image with ``rpmbuild``; the other kinds
+need one with stdeb.
+
 Inputs: the source tarball, as the source archive job made it; none for
 a binary.
 
@@ -55,6 +62,12 @@ Parameters (``params.json``):
     place of the ``Upstream-Version-Suffix`` of ``stdeb.cfg``. Optional;
     for a package that has to rank above one of the same name and
     version that a distribution has of its own.
+``spec``
+    For a tool that is built as an RPM: the text of its spec file.
+``dist``
+    With ``spec``: what ``%{?dist}`` in the spec stands for, such as
+    ``.el10``: the suffix of the repository the package is published in.
+    Default: what this image says.
 ``fetch``
     For a binary, in place of a build: the package files to fetch, a
     list of objects with ``url``, ``sha256``, ``name``, ``version`` and
@@ -90,7 +103,7 @@ import time
 from core_workspace import EXIT_FAILED, EXIT_INFRASTRUCTURE, EXIT_OK
 from core_workspace import Failure, IN_DIR, JOB_DIR, OUT_DIR
 from core_workspace import run, section
-from package_build import control_fields, output_of, sha256_of
+from package_build import control_fields, output_of, rpm_repository_metadata, sha256_of
 
 WORK = '/ws'
 SOURCE_DIR = os.path.join(WORK, 'source')
@@ -132,6 +145,15 @@ class ToolJob:
                 and re.match(r'^[0-9a-f]{64}$', one['sha256']) for one in self.fetch)):
             raise Failure('bad_parameters', '"fetch" must list package files, each with its url, sha256, name, '
                                             'version and architecture', EXIT_FAILED)
+        self.spec, self.dist = params.get('spec'), params.get('dist')
+        if self.spec is not None and not (isinstance(self.spec, str) and self.spec.strip()
+                                          and len(self.spec) <= 32 * 1024):
+            raise Failure('bad_parameters', '"spec" must be the text of a spec file', EXIT_FAILED)
+        if self.dist is not None and not (
+                isinstance(self.dist, str) and re.match(r'^\.?[0-9A-Za-z.+~]{1,32}$', self.dist)):
+            raise Failure('bad_parameters', '"dist" must be the end of a package version, such as .el10',
+                          EXIT_FAILED)
+        self.format = 'rpm' if self.spec is not None else 'deb'
         self.wanted_version = params.get('version')
         if self.wanted_version is not None and not (
                 isinstance(self.wanted_version, str) and VERSION.match(self.wanted_version)):
@@ -314,6 +336,10 @@ class ToolJob:
                                        'sha256': sha256_of(path)})
             self.built.append({'package': fields['Package'], 'version': fields['Version'],
                                'section': build['section']})
+        self.check_expected()
+
+    def check_expected(self):
+        """The build must leave the packages that were asked for, and no others."""
         if self.expected is not None:
             built = sorted((package['package'], package['version']) for package in self.built)
             expected = sorted((package['name'], package['version']) for package in self.expected)
@@ -321,6 +347,62 @@ class ToolJob:
                 raise Failure('build_failed', 'the build left %s, and %s was expected' % (
                     ', '.join('%s %s' % pair for pair in built),
                     ', '.join('%s %s' % pair for pair in expected)), EXIT_FAILED)
+
+    def build_rpm(self):
+        """Build the one package of the spec, and its source package."""
+        archive = os.path.join(IN_DIR, self.source)
+        if not os.path.isfile(archive):
+            raise Failure('bad_parameters', 'there is no input named %s' % self.source, EXIT_FAILED)
+        top = os.path.join(WORK, 'rpmbuild')
+        for directory in ('SPECS', 'SOURCES'):
+            os.makedirs(os.path.join(top, directory))
+        spec = os.path.join(top, 'SPECS', self.project + '.spec')
+        with open(spec, 'w') as f:
+            f.write(self.spec)
+        defines = ['--define', '_topdir ' + top]
+        if self.dist is not None:
+            defines += ['--define', 'dist ' + self.dist]
+        # The spec has one source, by any name: the project at its tag.
+        parsed = subprocess.run(['rpmspec', '-P'] + defines + [spec], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, errors='replace')
+        if parsed.returncode != 0:
+            sys.stdout.write(parsed.stderr)
+            raise Failure('bad_source', 'the spec cannot be read', EXIT_FAILED)
+        sources = re.findall(r'^Source[0-9]*\s*:\s*(\S+)\s*$', parsed.stdout, re.M | re.I)
+        if len(sources) != 1 or not NAME.match(sources[0].rsplit('/', 1)[-1]):
+            raise Failure('bad_source', 'the spec must have one source, which is the project at its tag',
+                          EXIT_FAILED)
+        shutil.copy(archive, os.path.join(top, 'SOURCES', sources[0].rsplit('/', 1)[-1]))
+        code = run(['rpmbuild'] + defines + ['-ba', spec], env=self.env)
+        if code != 0:
+            raise Failure('build_failed', 'the build of the package failed', EXIT_FAILED)
+        made = sorted(glob.glob(os.path.join(top, 'RPMS', '*', '*.rpm'))
+                      + glob.glob(os.path.join(top, 'SRPMS', '*.src.rpm')))
+        binaries = [path for path in made if not path.endswith('.src.rpm')]
+        if len(binaries) != 1 or len(made) != 2:
+            raise Failure('build_failed', 'the build did not leave one binary package and its source package',
+                          EXIT_FAILED)
+        packages = os.path.join(OUT_DIR, 'packages')
+        os.makedirs(packages, exist_ok=True)
+        for path in made:
+            name, version, arch = output_of(
+                ['rpm', '-qp', '--qf', '%{NAME} %{VERSION}-%{RELEASE} %{ARCH}', path]).split()
+            if path in binaries:
+                if arch != 'noarch':
+                    raise Failure('build_failed', '%s is for %s, and a tool package must be for all '
+                                                  'architectures' % (name, arch), EXIT_FAILED)
+                run(['rpm', '-qp', '--qf', '%{NAME} %{VERSION}-%{RELEASE} %{ARCH}\\n'
+                     '[  requires %{REQUIRENEVRS}\\n][  provides %{PROVIDENEVRS}\\n]', path])
+                run(['rpm', '-qpl', path])
+                self.built.append({'package': name, 'version': version, 'section': 'spec'})
+                self.version = version.rsplit('-', 1)[0]
+            shutil.copy(path, packages)
+            self.artifacts.append({'name': 'packages/' + os.path.basename(path),
+                                   'bytes': os.path.getsize(path), 'sha256': sha256_of(path)})
+        if self.wanted_version is not None and self.version != self.wanted_version:
+            raise Failure('build_failed', 'the package has version %s, and %s was asked for' % (
+                self.version, self.wanted_version), EXIT_FAILED)
+        self.check_expected()
 
     def fetch_packages(self):
         """Fetch the package files of a binary, and see that they are what was asked for."""
@@ -372,6 +454,16 @@ class ToolJob:
 
     def collect(self):
         packages = os.path.join(OUT_DIR, 'packages')
+        if self.format == 'rpm':
+            described = rpm_repository_metadata(packages, self.env)
+            for one in described:
+                print('%10d  %s' % (os.path.getsize(os.path.join(OUT_DIR, one['file'])),
+                                    os.path.basename(one['file'])))
+            with open(os.path.join(OUT_DIR, 'repo-metadata.json'), 'w') as f:
+                json.dump({'version': 1, 'format': 'rpm', 'packages': described}, f)
+                f.write('\n')
+            print('Described %d packages for a repository.' % len(described))
+            return
         described = []
         for name in sorted(os.listdir(packages)):
             path = os.path.join(packages, name)
@@ -398,6 +490,8 @@ class ToolJob:
         try:
             if self.fetch is not None:
                 self.stage('Fetch the package files', self.fetch_packages)
+            elif self.format == 'rpm':
+                self.stage('Build', self.build_rpm)
             else:
                 self.stage('Unpack the source', self.unpack)
                 self.stage('Build', self.build)
@@ -405,6 +499,10 @@ class ToolJob:
         except Failure as failure:
             status, message, code = failure.status, str(failure), failure.code
         tools = {
+            'python': sys.version.split()[0],
+            'rpm-build': output_of(['rpm', '-q', '--qf', '%{VERSION}-%{RELEASE}', 'rpm-build']),
+            'createrepo_c': output_of(['rpm', '-q', '--qf', '%{VERSION}-%{RELEASE}', 'createrepo_c']),
+        } if self.format == 'rpm' else {
             'python': sys.version.split()[0],
             'stdeb': output_of([sys.executable, '-c', 'import stdeb; print(stdeb.__version__)']),
             'setuptools': output_of([sys.executable, '-c', 'import setuptools; print(setuptools.__version__)']),
@@ -414,7 +512,7 @@ class ToolJob:
         }
         with open(os.path.join(OUT_DIR, 'results.json'), 'w') as f:
             json.dump({'schema_version': 1, 'job': 'tool_build', 'status': status, 'message': message,
-                       'project': self.project, 'version': self.version, 'format': 'deb',
+                       'project': self.project, 'version': self.version, 'format': self.format,
                        'built': self.built, 'tools': tools, 'stages': self.stages,
                        'artifacts': self.artifacts, 'warnings': self.warnings}, f, indent=1)
             f.write('\n')

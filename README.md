@@ -17,6 +17,7 @@ file and anything it copies in.
 | `images/almalinux-10` | AlmaLinux 10 | Linux builds on RHEL 10 and its rebuilds |
 | `images/windows-ltsc2025` | Windows Server LTSC 2025 | Windows builds |
 | `images/ubuntu-22.04-tools` | Ubuntu 22.04 | The tool packages, built once for every Ubuntu and Debian target |
+| `images/almalinux-10-tools` | AlmaLinux 10 | The tool packages that are RPMs, such as bloom-rpm-macros, built from a spec kept in the rosdistro |
 
 These hold the base operating system and the build tools: a compiler, CMake,
 git, Python, and colcon, vcstool and rosdep. On Windows they hold the Visual
@@ -53,7 +54,7 @@ kind of job. Every image copies them in.
 | `core_workspace.py` | Builds a workspace from source and tests it |
 | `package_build.py` | Builds one ROS package as a package of the target: Debian packages in the Ubuntu image, RPM packages in the AlmaLinux image |
 | `release.py` | The release check, which looks at every release and every tool in a rosdistro and builds nothing, and the source archive and tool archive jobs, which make the tarball that builds of a release or a tool read |
-| `tool_build.py` | Builds the Debian packages of a tool: a Python project that is not a ROS package, such as catkin_pkg, as its `stdeb.cfg` describes it. For a binary, which cannot be built, it fetches the package files and checks them against their hashes |
+| `tool_build.py` | Builds the Debian packages of a tool: a Python project that is not a ROS package, such as catkin_pkg, as its `stdeb.cfg` describes it. For a tool with a spec, it builds the RPM with `rpmbuild`. For a binary, which cannot be built, it fetches the package files and checks them against their hashes |
 
 A package build takes the source as a tarball and the package's name:
 

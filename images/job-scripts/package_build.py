@@ -1037,40 +1037,7 @@ class RpmJob(Job):
             shutil.copy(path, os.path.join(TEST_RESULTS_DIR, '%03d-%s' % (number, os.path.basename(path))))
 
     def repository_metadata(self, packages):
-        """
-        Each package's entries in a repository index, as createrepo_c
-        writes them, turned from XML into plain data.
-        """
-        scratch = os.path.join(WORK, 'repodata')
-        os.makedirs(scratch)
-        for name in os.listdir(packages):
-            if name.endswith('.rpm'):
-                os.link(os.path.join(packages, name), os.path.join(scratch, name))
-        code = run(['createrepo_c', '--no-database', '--simple-md-filenames',
-                    '--general-compress-type', 'gz', scratch], env=self.env)
-        if code != 0:
-            raise Failure('build_failed', 'the packages could not be described for a repository', EXIT_FAILED)
-
-        def entries(part):
-            with gzip.open(os.path.join(scratch, 'repodata', part + '.xml.gz')) as f:
-                return [xml_tree(element) for element in ElementTree.parse(f).getroot()]
-
-        def attribute(node, name):
-            return dict(node['attrs']).get(name)
-
-        by_hash = {part: {attribute(node, 'pkgid'): node for node in entries(part)}
-                   for part in ('filelists', 'other')}
-        described = []
-        for primary in entries('primary'):
-            children = {child['tag']: child for child in primary['children']}
-            checksum = children['checksum'].get('text')
-            described.append({
-                'file': 'packages/' + os.path.basename(attribute(children['location'], 'href')),
-                'primary': primary,
-                'filelists': by_hash['filelists'][checksum],
-                'other': by_hash['other'][checksum],
-            })
-        return described
+        return rpm_repository_metadata(packages, self.env)
 
     def describe(self, path):
         run(['rpm', '-qp', '--qf',
@@ -1155,6 +1122,47 @@ def write_local_rosdistro(directory, rosdistro, index_entry, platforms, releases
                         'distribution_file': [distribution], 'release_package_xmls': manifests,
                         'source_repo_package_xmls': {}}, f)
     return path
+
+
+def rpm_repository_metadata(packages, env):
+    """
+    Each RPM's entries in a repository index, as createrepo_c writes
+    them, turned from XML into plain data.
+    """
+    scratch = os.path.join(WORK, 'repodata')
+    os.makedirs(scratch)
+    for name in os.listdir(packages):
+        if name.endswith('.rpm'):
+            try:
+                os.link(os.path.join(packages, name), os.path.join(scratch, name))
+            except OSError:
+                # Another file system.
+                shutil.copy(os.path.join(packages, name), os.path.join(scratch, name))
+    code = run(['createrepo_c', '--no-database', '--simple-md-filenames',
+                '--general-compress-type', 'gz', scratch], env=env)
+    if code != 0:
+        raise Failure('build_failed', 'the packages could not be described for a repository', EXIT_FAILED)
+
+    def entries(part):
+        with gzip.open(os.path.join(scratch, 'repodata', part + '.xml.gz')) as f:
+            return [xml_tree(element) for element in ElementTree.parse(f).getroot()]
+
+    def attribute(node, name):
+        return dict(node['attrs']).get(name)
+
+    by_hash = {part: {attribute(node, 'pkgid'): node for node in entries(part)}
+               for part in ('filelists', 'other')}
+    described = []
+    for primary in entries('primary'):
+        children = {child['tag']: child for child in primary['children']}
+        checksum = children['checksum'].get('text')
+        described.append({
+            'file': 'packages/' + os.path.basename(attribute(children['location'], 'href')),
+            'primary': primary,
+            'filelists': by_hash['filelists'][checksum],
+            'other': by_hash['other'][checksum],
+        })
+    return described
 
 
 def control_fields(control):

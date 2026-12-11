@@ -45,22 +45,43 @@
     }
   },
   "tools": {
-    "pool": "release",
-    "os": "linux",
-    "arch": "amd64",
-    "job": {
-      "image": {
-        "build": {
-          "context": "stored:images.tar",
-          "build_file": "ubuntu-22.04-tools/Dockerfile"
-        }
-      },
-      "command": [
-        "python3",
-        "/opt/job-scripts/tool_build.py"
-      ],
-      "parameters": {},
-      "timeout_seconds": 1800
+    "deb": {
+      "pool": "release",
+      "os": "linux",
+      "arch": "amd64",
+      "job": {
+        "image": {
+          "build": {
+            "context": "stored:images.tar",
+            "build_file": "ubuntu-22.04-tools/Dockerfile"
+          }
+        },
+        "command": [
+          "python3",
+          "/opt/job-scripts/tool_build.py"
+        ],
+        "parameters": {},
+        "timeout_seconds": 1800
+      }
+    },
+    "rpm": {
+      "pool": "release",
+      "os": "linux",
+      "arch": "amd64",
+      "job": {
+        "image": {
+          "build": {
+            "context": "stored:images.tar",
+            "build_file": "almalinux-10-tools/Dockerfile"
+          }
+        },
+        "command": [
+          "python3",
+          "/opt/job-scripts/tool_build.py"
+        ],
+        "parameters": {},
+        "timeout_seconds": 1800
+      }
     }
   },
   "targets": [

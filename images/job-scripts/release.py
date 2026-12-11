@@ -101,10 +101,29 @@ that has to rank above a package of the same name and version that a
 distribution has of its own. A tool package is built once, for every
 target, and carries nothing of a target in its version.
 
+A tool whose package is an RPM names a spec file in place of all that,
+as a path in the rosdistro::
+
+      bloom:
+        url: https://github.com/ros-infrastructure/bloom.git
+        version: 0.14.4
+        rpm:
+          spec: tools/bloom-rpm-macros.spec
+
+The project's own repository has no packaging for an RPM, so the spec is
+kept beside the tools file. It is an ordinary spec for one package for
+every architecture (``BuildArch: noarch``): its ``Name`` is the
+package's, its ``Version`` is the entry's, and its ``Release`` is the
+rest of the package's version, with ``%{?dist}`` at its end if the
+package is to carry the suffix of the repository it is published in. It
+has one source, which is the project at the tag. Such a tool is built
+for the targets with RPM packages, and the others for those with Debian
+packages. A change to the spec needs a new ``Release``.
+
 The release check looks at each tool as it looks at a release: the tag
 names a commit, and at the tag the project has a ``setup.py`` and a
-``stdeb.cfg`` from which its packages and their versions can be told. It
-reports them under ``tools``. **The tool archive job**
+``stdeb.cfg`` from which its packages and their versions can be told, or
+the rosdistro has the spec. It reports them under ``tools``. **The tool archive job**
 (``"job": "tool_archive"``) makes the tarball of one tool, as the source
 archive job does for a release.
 
@@ -145,7 +164,8 @@ Parameters of the release check:
 ``archived_tools``
     The tools the source archive already holds: a list of objects with
     ``name``, ``version``, ``url``, ``tag``, ``commit``, ``packages``,
-    ``debian_version`` and ``upstream_version_suffix``.
+    ``debian_version`` and ``upstream_version_suffix``, and ``spec`` for
+    one with a spec.
 ``targets``
     The targets to resolve keys for: a list of objects with ``os``,
     ``version``, ``required`` and ``skip_keys``, the keys that builds for
@@ -157,8 +177,8 @@ and ``repository``, ``url``, ``version``, ``tag``, ``commit``,
 ``skip`` and ``build`` as the release check reported them.
 
 Parameters of the tool archive job: ``name``, ``url``, ``version``,
-``tag``, ``commit``, ``debian_version`` and ``upstream_version_suffix`` as
-the release check reported them.
+``tag``, ``commit``, ``debian_version``, ``upstream_version_suffix`` and
+``spec``, the text of the spec, as the release check reported them.
 """
 
 import configparser
@@ -216,6 +236,11 @@ DEBIAN_NAME = re.compile(r'^[a-z0-9][a-z0-9+.-]+$')
 DEFAULT_TOOLS_FILE = 'tools.yaml'
 # What a tool's entry may say in place of its stdeb.cfg.
 TOOL_OVERRIDES = ('debian_version', 'upstream_version_suffix')
+# A spec file, as a path under the rosdistro, and how large one may be.
+SPEC_PATH = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]*\.spec$')
+MAX_SPEC = 32 * 1024
+# The part of an RPM's version after the dash, as a spec states it.
+RPM_RELEASE = re.compile(r'^([0-9A-Za-z.+~]{1,32})(%\{\?dist\})?$')
 # The address of a file that is checked against a hash after it is
 # fetched, so http will do, and a Debian package's file name.
 FILE_URL = re.compile(r'^https?://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]+)?(/[A-Za-z0-9._~+-]+)+$')
@@ -628,9 +653,9 @@ def read_tool(name, entry):
     """One entry of the tools file: (tool, problem)."""
     if not NAME.match(str(name)) or str(name) != str(name).lower():
         return None, 'the name is not usable: letters in lower case, digits, dashes and underscores'
-    if not isinstance(entry, dict) or set(entry) - {'url', 'version', 'tags'} - set(TOOL_OVERRIDES):
-        return None, 'a tool has "url", "version", "tags", "debian_version" and "upstream_version_suffix", ' \
-                     'and nothing else'
+    if not isinstance(entry, dict) or set(entry) - {'url', 'version', 'tags', 'rpm'} - set(TOOL_OVERRIDES):
+        return None, 'a tool has "url", "version", "tags", "debian_version", "upstream_version_suffix" ' \
+                     'and "rpm", and nothing else'
     url, version = entry.get('url'), str(entry.get('version', ''))
     if not isinstance(url, str) or not URL.match(url):
         return None, 'the tool needs a "url": the https address of the source repository'
@@ -651,7 +676,56 @@ def read_tool(name, entry):
             if not DEBIAN_VERSION.match(value):
                 return None, '"%s" must be a part of a Debian version, such as 100 or +upstream' % override
         overrides[override] = value
-    return dict({'name': str(name), 'url': url, 'version': version, 'tag': tag}, **overrides), None
+    # A tool whose package is an RPM names its spec.
+    spec_path = None
+    if 'rpm' in entry:
+        rpm = entry['rpm']
+        spec_path = rpm.get('spec') if isinstance(rpm, dict) and set(rpm) == {'spec'} else None
+        if not isinstance(spec_path, str) or not SPEC_PATH.match(spec_path) or '..' in spec_path:
+            return None, '"rpm" must name a spec file of the rosdistro, as "spec: tools/<name>.spec"'
+        if any(value is not None for value in overrides.values()):
+            return None, 'a tool with a spec has its version from the spec, not from "%s"' % '" or "'.join(
+                TOOL_OVERRIDES)
+    return dict({'name': str(name), 'url': url, 'version': version, 'tag': tag, 'spec_path': spec_path,
+                 'spec': None}, **overrides), None
+
+
+def spec_package(tool):
+    """
+    The package a tool's spec makes, told from its text without running
+    anything: (packages, problems). A spec is for one package for every
+    architecture, with the tool's version.
+    """
+    text = tool['spec']
+    if not isinstance(text, str) or not text.strip() or len(text.encode()) > MAX_SPEC \
+            or any(ord(c) < 32 and c not in '\n\t' for c in text):
+        return [], ['the spec is not text of at most %d bytes' % MAX_SPEC]
+    tags, problems = {}, []
+    for line in text.splitlines():
+        found = re.match(r'^(Name|Version|Release|BuildArch|Source[0-9]*)\s*:\s*(.*?)\s*$', line, re.I)
+        if found:
+            tag = 'source' if found.group(1).lower().startswith('source') else found.group(1).lower()
+            tags.setdefault(tag, []).append(found.group(2))
+        if re.match(r'^%package(\s|$)', line):
+            problems.append('the spec makes more than one package')
+    one = {tag: values[0] if len(values) == 1 else None for tag, values in tags.items()}
+    name, release = one.get('name') or '', RPM_RELEASE.match(one.get('release') or '')
+    if not DEBIAN_NAME.match(name):
+        problems.append('the spec needs one "Name:", the name of the package in lower case')
+    if one.get('version') != tool['version']:
+        problems.append('the spec needs "Version: %s", as its entry says' % tool['version'])
+    if not release:
+        problems.append('the spec needs one "Release:", such as 1%{?dist}')
+    if one.get('buildarch') != 'noarch':
+        problems.append('the spec needs "BuildArch: noarch": a tool package is for every architecture')
+    if not one.get('source'):
+        problems.append('the spec needs one source, which is the project at its tag')
+    if not re.search(r'^%files\s*$', text, re.M):
+        problems.append('the spec needs a "%files" for its package')
+    if problems:
+        return [], sorted(set(problems))
+    return [{'name': name, 'section': 'spec', 'version': '%s-%s' % (tool['version'], release.group(1)),
+             'depends': [], 'dist': bool(release.group(2))}], []
 
 
 def tool_packages(directory, tool):
@@ -659,8 +733,11 @@ def tool_packages(directory, tool):
     The packages a tool's source makes, told from its stdeb.cfg without
     running anything of it: (packages, problems). Each package has its
     name, its whole version, the section it is from, and the packages it
-    says it needs, where it runs or to be built.
+    says it needs, where it runs or to be built. A tool with a spec
+    has the one package of the spec.
     """
+    if tool.get('spec') is not None:
+        return spec_package(tool)
     for needed in ('setup.py', 'stdeb.cfg'):
         if not os.path.isfile(os.path.join(directory, needed)):
             return [], ['the source has no %s at its top' % needed]
@@ -732,11 +809,17 @@ def check_tools(params, rosdistro_url, problem):
         if message:
             problem(str(name), message)
             continue
+        if tool['spec_path']:
+            tool['spec'] = fetch_optional(rosdistro_url + '/' + tool['spec_path'])
+            if tool['spec'] is None:
+                problem(name, 'the rosdistro has no %s' % tool['spec_path'])
+                continue
         commit, message = tag_commit(tool['url'], tool['tag'])
         record = dict(tool, commit=commit, packages=[], state='failed')
         tools.append(record)
         known = archived.get((name, tool['version']))
-        if known and all(known.get(override) == tool[override] for override in TOOL_OVERRIDES):
+        if known and known.get('spec') == tool['spec'] \
+                and all(known.get(override) == tool[override] for override in TOOL_OVERRIDES):
             record.update(state='archived', commit=known['commit'], packages=known['packages'])
             for what, was, now in (('url', known.get('url'), tool['url']), ('tag', known.get('tag'), tool['tag'])):
                 if was is not None and was != now:
@@ -799,6 +882,8 @@ def tool_archive(params):
         'url': params.get('url'), 'version': params.get('version'), 'tags': {'release': '{version}'},
         **{override: params[override] for override in TOOL_OVERRIDES if params.get(override) is not None}})
     tag, commit = params.get('tag', ''), params.get('commit', '')
+    if tool and params.get('spec') is not None:
+        tool['spec'] = params['spec']
     if message or not tool or not TAG.match(tag) or '..' in tag or not COMMIT.match(commit):
         raise Failure('bad_parameters', message or 'the tool is not described properly', EXIT_FAILED)
     name, version = tool['name'], tool['version']
@@ -823,6 +908,8 @@ def tool_archive(params):
               'commit': commit, 'debian_version': tool['debian_version'],
               'upstream_version_suffix': tool['upstream_version_suffix'], 'sha256': sha256, 'size': size,
               'packages': packages, 'rosdistro_url': params.get('rosdistro_url', '')}
+    if tool['spec'] is not None:
+        record['spec'] = tool['spec']
     with open(os.path.join(OUT_DIR, 'record.json'), 'w') as f:
         json.dump(record, f, indent=1)
         f.write('\n')
