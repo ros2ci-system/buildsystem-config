@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+# Copyright 2026 The ros2ci authors
+# SPDX-License-Identifier: Apache-2.0
+
+"""
+The tool build job: Debian packages of a Python project that is not a
+ROS package, such as catkin_pkg or a part of colcon.
+
+The project says how it is packaged in its ``stdeb.cfg``, which the
+release tool of the real packages reads
+(ros-infrastructure/ros_release_python). This job does what that tool
+does, with the same arguments: for each section of the file it runs
+stdeb once, which leaves one binary package and its source package. A
+project with two sections, such as catkin_pkg, makes two of each.
+
+The packages are for every architecture and for every Ubuntu and Debian
+release from the one of this image on. Their versions are the project's
+own and carry nothing of a target: ``<version>-<Debian-Version>``.
+
+Two things differ from the release tool, because the packaging tools of
+today refuse what those of its time let pass:
+
+- A maintainer without an address is replaced by the author. dpkg does
+  not accept a changelog without an address.
+- The packaging does not run tests. What it would run is a search for
+  unit tests over the installed modules, which takes a module such as
+  ``catkin_pkg.cli.test_changelog`` for one.
+
+Inputs: the source tarball, as the source archive job made it.
+
+Parameters (``params.json``):
+
+``project``
+    The name of the project, which names the build.
+``source``
+    The name of the input that holds the source. Default
+    ``source.tar.gz``.
+``debian_version``
+    The Debian version to give every package, in place of the one in
+    ``stdeb.cfg``. Optional; for a package that has to be made again
+    from the same source.
+
+Results: ``packages/`` with the binary and source packages,
+``repo-metadata.json`` describing them for a repository, and
+``results.json``, which lists each package with its version under
+``built``.
+"""
+
+import configparser
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+
+from core_workspace import EXIT_FAILED, EXIT_OK
+from core_workspace import Failure, IN_DIR, JOB_DIR, OUT_DIR
+from core_workspace import run, section
+from package_build import control_fields, output_of, sha256_of
+
+WORK = '/ws'
+SOURCE_DIR = os.path.join(WORK, 'source')
+
+NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
+VERSION = re.compile(r'^[0-9][0-9A-Za-z.+~]*$')
+DEBIAN_VERSION = re.compile(r'^[0-9A-Za-z.+~]+$')
+# One setting for the project's setup.py, as stdeb.cfg gives them.
+SETTING = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/+-]*$')
+UNSET = ('', 'UNKNOWN', 'None')
+
+
+def debian_name(name):
+    """A Python project's name as part of a Debian package name."""
+    return name.lower().replace('_', '-')
+
+
+class ToolJob:
+
+    def __init__(self, params):
+        self.project = params.get('project', '')
+        self.source = params.get('source', 'source.tar.gz')
+        self.debian_version = params.get('debian_version')
+        if not isinstance(self.project, str) or not NAME.match(self.project):
+            raise Failure('bad_parameters', '"project" must be the name of the project', EXIT_FAILED)
+        if self.debian_version is not None and not (
+                isinstance(self.debian_version, str) and DEBIAN_VERSION.match(self.debian_version)):
+            raise Failure('bad_parameters', '"debian_version" must be a Debian version', EXIT_FAILED)
+        self.env = dict(os.environ, DEBIAN_FRONTEND='noninteractive', PYTHONUNBUFFERED='1',
+                        DEB_BUILD_OPTIONS='nocheck')
+        self.stages, self.artifacts, self.built, self.warnings = [], [], [], []
+        self.version = ''
+
+    def stage(self, name, function):
+        section(name)
+        started = time.time()
+        try:
+            function()
+        except Failure:
+            self.stages.append({'name': name, 'seconds': round(time.time() - started, 1), 'ok': False})
+            raise
+        self.stages.append({'name': name, 'seconds': round(time.time() - started, 1), 'ok': True})
+
+    def unpack(self):
+        archive = os.path.join(IN_DIR, self.source)
+        if not os.path.isfile(archive):
+            raise Failure('bad_parameters', 'there is no input named %s' % self.source, EXIT_FAILED)
+        os.makedirs(SOURCE_DIR)
+        try:
+            with tarfile.open(archive) as tar:
+                # Refuses members that would land outside the directory.
+                tar.extractall(SOURCE_DIR, filter='data')
+        except (tarfile.TarError, OSError) as e:
+            raise Failure('bad_source', 'the source tarball cannot be unpacked: %s' % e, EXIT_FAILED)
+        found = sorted(directory for directory, _, files in os.walk(SOURCE_DIR)
+                       if 'stdeb.cfg' in files and 'setup.py' in files)
+        # The project is the top of the source, or the one directory in it.
+        tops = [d for d in found if os.path.relpath(d, SOURCE_DIR).count(os.sep) == 0]
+        if len(tops) != 1:
+            raise Failure('bad_source', 'the source has no setup.py with a stdeb.cfg beside it at its top',
+                          EXIT_FAILED)
+        self.tree = tops[0]
+        if os.path.exists(os.path.join(self.tree, 'debian')):
+            raise Failure('bad_source', 'the project has a debian directory of its own', EXIT_FAILED)
+        config = configparser.RawConfigParser()
+        try:
+            config.read(os.path.join(self.tree, 'stdeb.cfg'))
+        except configparser.Error as e:
+            raise Failure('bad_source', 'stdeb.cfg cannot be read: %s' % e, EXIT_FAILED)
+        self.config = config
+        print('Found %s in %s, with %s.' % (
+            self.project, os.path.relpath(self.tree, SOURCE_DIR) or '.',
+            'the sections ' + ', '.join(config.sections()) if config.sections() else 'no sections'))
+
+    def setup(self, settings, *questions):
+        """What the project's setup.py answers, a line for each question."""
+        result = subprocess.run([sys.executable, 'setup.py'] + list(questions), cwd=self.tree,
+                                env=dict(self.env, **settings), stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, errors='replace')
+        lines = [line.strip() for line in result.stdout.splitlines()]
+        if result.returncode != 0 or len(lines) < len(questions):
+            sys.stdout.write(result.stderr)
+            raise Failure('bad_source', 'setup.py does not say its %s' % ', '.join(
+                question.lstrip('-') for question in questions), EXIT_FAILED)
+        return lines[-len(questions):]
+
+    def builds(self):
+        """
+        The packages to build: one for each section of stdeb.cfg, or one
+        from its defaults when it has no sections.
+        """
+        sections = self.config.sections() or [configparser.DEFAULTSECT]
+        builds = []
+        for name in sections:
+            get = lambda option, default='': self.config.get(name, option, fallback=default).strip()  # noqa: E731
+            if self.config.has_option(name, 'No-Python3'):
+                print('%s is not for Python 3; left out.' % name)
+                continue
+            settings = {}
+            for setting in get('Setup-Env-Vars').split():
+                if not SETTING.match(setting):
+                    raise Failure('bad_source', 'stdeb.cfg has a setting that cannot be used: %r' % setting,
+                                  EXIT_FAILED)
+                key, value = setting.split('=', 1)
+                settings[key] = value
+            project, version, maintainer, address, author, author_address = self.setup(
+                settings, '--name', '--version', '--maintainer', '--maintainer-email', '--author',
+                '--author-email')
+            # With sections, a section is for the project of its name.
+            if name != configparser.DEFAULTSECT and debian_name(project) != debian_name(name):
+                raise Failure('bad_source', 'the section %s of stdeb.cfg builds a project named %s' % (
+                    name, project), EXIT_FAILED)
+            if not VERSION.match(version):
+                raise Failure('bad_source', 'version %r cannot be a package version' % version, EXIT_FAILED)
+            if self.version and version != self.version:
+                raise Failure('bad_source', 'the sections of stdeb.cfg build different versions', EXIT_FAILED)
+            self.version = version
+            debian_version = self.debian_version or get('Debian-Version', '1')
+            if not DEBIAN_VERSION.match(debian_version):
+                raise Failure('bad_source', 'Debian-Version %r cannot be used' % debian_version, EXIT_FAILED)
+            if maintainer in UNSET or address in UNSET:
+                maintainer, address = author, author_address
+            if maintainer in UNSET or address in UNSET or not re.match(r'^[^<>\n]+$', maintainer) \
+                    or not re.match(r'^[^<>\s]+@[^<>\s]+$', address):
+                raise Failure('bad_source', 'setup.py names neither a maintainer nor an author with an address',
+                              EXIT_FAILED)
+            builds.append({'section': name, 'settings': settings, 'project': project,
+                           'source': 'python3-' + debian_name(project), 'debian_version': debian_version,
+                           'maintainer': '%s <%s>' % (maintainer, address)})
+        if not builds:
+            raise Failure('bad_source', 'stdeb.cfg leaves nothing to build for Python 3', EXIT_FAILED)
+        return builds
+
+    def build(self):
+        packages = os.path.join(OUT_DIR, 'packages')
+        os.makedirs(packages, exist_ok=True)
+        for build in self.builds():
+            print('\n-- %s, as %s' % (build['project'], build['source']), flush=True)
+            dist = os.path.join(self.tree, 'deb_dist')
+            for leftover in (dist, os.path.join(self.tree, 'dist')):
+                shutil.rmtree(leftover, ignore_errors=True)
+            # The arguments of ros_release_python, and the maintainer.
+            code = run([sys.executable, 'setup.py', '--command-packages=stdeb.command',
+                        'sdist_dsc', '--source', build['source'],
+                        '--with-python3', 'true', '--with-python2', 'false',
+                        '--force-x-python3-version', '--debian-version', build['debian_version'],
+                        '--maintainer', build['maintainer'], 'bdist_deb'],
+                       cwd=self.tree, env=dict(self.env, **build['settings']))
+            if code != 0:
+                raise Failure('build_failed', 'the build of %s failed' % build['source'], EXIT_FAILED)
+            made = sorted(path for pattern in ('*.deb', '*.dsc', '*.orig.tar.*', '*.debian.tar.*', '*.diff.gz')
+                          for path in glob.glob(os.path.join(dist, pattern)))
+            debs = [path for path in made if path.endswith('.deb')]
+            if len(debs) != 1 or not any(path.endswith('.dsc') for path in made):
+                raise Failure('build_failed', 'the build of %s did not leave one binary package and its '
+                                              'source package' % build['source'], EXIT_FAILED)
+            fields = dict(control_fields(output_of(['dpkg-deb', '-f', debs[0]])))
+            expected = '%s-%s' % (self.expected_upstream(build), build['debian_version'])
+            if fields.get('Architecture') != 'all':
+                raise Failure('build_failed', '%s is for %s, and a tool package must be for all architectures'
+                              % (fields.get('Package'), fields.get('Architecture')), EXIT_FAILED)
+            if fields.get('Version') != expected:
+                raise Failure('build_failed', '%s has version %s, not the expected %s' % (
+                    fields.get('Package'), fields.get('Version'), expected), EXIT_FAILED)
+            run(['dpkg-deb', '--info', debs[0]])
+            for path in made:
+                name = os.path.basename(path)
+                if os.path.exists(os.path.join(packages, name)):
+                    raise Failure('build_failed', 'two sections of stdeb.cfg left a file named %s' % name,
+                                  EXIT_FAILED)
+                shutil.copy(path, packages)
+                self.artifacts.append({'name': 'packages/' + name, 'bytes': os.path.getsize(path),
+                                       'sha256': sha256_of(path)})
+            self.built.append({'package': fields['Package'], 'version': fields['Version'],
+                               'section': build['section']})
+
+    def expected_upstream(self, build):
+        """The project's version as the package carries it."""
+        get = lambda option: self.config.get(build['section'], option, fallback='').strip()  # noqa: E731
+        forced = get('Forced-Upstream-Version')
+        return forced or get('Upstream-Version-Prefix') + self.version + get('Upstream-Version-Suffix')
+
+    def collect(self):
+        packages = os.path.join(OUT_DIR, 'packages')
+        described = []
+        for name in sorted(os.listdir(packages)):
+            path = os.path.join(packages, name)
+            if name.endswith('.deb'):
+                kind, control = 'binary', output_of(['dpkg-deb', '-f', path])
+            elif name.endswith('.dsc'):
+                kind = 'source'
+                with open(path, errors='replace') as f:
+                    control = f.read()
+            else:
+                continue
+            fields = control_fields(control)
+            if not fields:
+                raise Failure('build_failed', 'the control fields of %s could not be read' % name, EXIT_FAILED)
+            described.append({'file': 'packages/' + name, 'kind': kind, 'fields': fields})
+            print('%10d  %s' % (os.path.getsize(path), name))
+        with open(os.path.join(OUT_DIR, 'repo-metadata.json'), 'w') as f:
+            json.dump({'version': 1, 'format': 'deb', 'packages': described}, f)
+            f.write('\n')
+        print('Described %d packages for a repository.' % len(described))
+
+    def install(self):
+        """The packages have to install together, on this release at least."""
+        debs = sorted(glob.glob(os.path.join(OUT_DIR, 'packages', '*.deb')))
+        if run(['apt-get', 'update'], env=self.env) != 0 or run(
+                ['apt-get', 'install', '-y', '--no-install-recommends'] + debs, env=self.env) != 0:
+            raise Failure('build_failed', 'the packages that were built do not install', EXIT_FAILED)
+
+    def main(self):
+        status, message, code = 'success', '', EXIT_OK
+        try:
+            self.stage('Unpack the source', self.unpack)
+            self.stage('Build', self.build)
+            self.stage('Collect', self.collect)
+            self.stage('Install what was built', self.install)
+        except Failure as failure:
+            status, message, code = failure.status, str(failure), failure.code
+        tools = {
+            'python': sys.version.split()[0],
+            'stdeb': output_of([sys.executable, '-c', 'import stdeb; print(stdeb.__version__)']),
+            'setuptools': output_of([sys.executable, '-c', 'import setuptools; print(setuptools.__version__)']),
+            'dpkg': output_of(['dpkg-query', '-W', '-f', '${Version}', 'dpkg']),
+            'debhelper': output_of(['dpkg-query', '-W', '-f', '${Version}', 'debhelper']),
+            'dh-python': output_of(['dpkg-query', '-W', '-f', '${Version}', 'dh-python']),
+        }
+        with open(os.path.join(OUT_DIR, 'results.json'), 'w') as f:
+            json.dump({'schema_version': 1, 'job': 'tool_build', 'status': status, 'message': message,
+                       'project': self.project, 'version': self.version, 'format': 'deb',
+                       'built': self.built, 'tools': tools, 'stages': self.stages,
+                       'artifacts': self.artifacts, 'warnings': self.warnings}, f, indent=1)
+            f.write('\n')
+        section('Result: %s%s' % (status, ' (%s)' % message if message else ''))
+        return code
+
+
+if __name__ == '__main__':
+    os.makedirs(OUT_DIR, exist_ok=True)
+    try:
+        with open(os.path.join(JOB_DIR, 'params.json')) as f:
+            parameters = json.load(f)
+        sys.exit(ToolJob(parameters).main())
+    except Failure as failure:
+        print('error: %s' % failure, flush=True)
+        with open(os.path.join(OUT_DIR, 'results.json'), 'w') as f:
+            json.dump({'schema_version': 1, 'job': 'tool_build', 'status': failure.status,
+                       'message': str(failure)}, f, indent=1)
+        sys.exit(failure.code)
