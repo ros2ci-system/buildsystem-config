@@ -16,6 +16,7 @@ file and anything it copies in.
 | `images/ubuntu-26.04` | Ubuntu 26.04 | Linux builds on Ubuntu |
 | `images/almalinux-10` | AlmaLinux 10 | Linux builds on RHEL 10 and its rebuilds |
 | `images/windows-ltsc2025` | Windows Server LTSC 2025 | Windows builds |
+| `images/ubuntu-22.04-tools` | Ubuntu 22.04 | The tool packages, built once for every Ubuntu and Debian target |
 
 These hold the base operating system and the build tools: a compiler, CMake,
 git, Python, and colcon, vcstool and rosdep. On Windows they hold the Visual
@@ -51,7 +52,8 @@ kind of job. Every image copies them in.
 |---|---|
 | `core_workspace.py` | Builds a workspace from source and tests it |
 | `package_build.py` | Builds one ROS package as a package of the target: Debian packages in the Ubuntu image, RPM packages in the AlmaLinux image |
-| `release.py` | The release check, which looks at every release in a rosdistro and builds nothing, and the source archive job, which makes the tarball that builds of a release read |
+| `release.py` | The release check, which looks at every release and every tool in a rosdistro and builds nothing, and the source archive and tool archive jobs, which make the tarball that builds of a release or a tool read |
+| `tool_build.py` | Builds the Debian packages of a tool: a Python project that is not a ROS package, such as catkin_pkg, as its `stdeb.cfg` describes it |
 
 A package build takes the source as a tarball and the package's name:
 
@@ -138,7 +140,8 @@ ci-admin release --rosdistro-url https://raw.githubusercontent.com/ros2ci-test-r
 
 `reconciler/home-lab.json` is what the coordinator's reconciler is given with
 `ci-admin reconcile-config`: the rosdistro repository and branch to follow,
-the release check and source archive jobs, and one entry for each target.
+the release check and source archive jobs, the job that builds tool
+packages, and one entry for each target.
 
 A target names the repository it publishes into, where job containers reach
 that repository, the platform rosdep resolves keys for, the package names a

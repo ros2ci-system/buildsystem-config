@@ -47,6 +47,12 @@ Parameters (``params.json``):
     Optional. A build that leaves other packages, or other versions,
     fails.
 
+``repositories``
+    Where the tool packages that were built before are, for the check
+    that what was built installs: a list of objects with ``url``,
+    ``suite`` and ``key``, the repository's public key in ASCII armor.
+    Optional. Nothing is built against them.
+
 Results: ``packages/`` with the binary and source packages,
 ``repo-metadata.json`` describing them for a repository, and
 ``results.json``, which lists each package with its version under
@@ -106,6 +112,14 @@ class ToolJob:
                 and isinstance(package.get('version'), str) for package in self.expected)):
             raise Failure('bad_parameters', '"packages" must list packages, each with its name and version',
                           EXIT_FAILED)
+        self.repositories = params.get('repositories', [])
+        if not (isinstance(self.repositories, list) and all(
+                isinstance(repository, dict)
+                and re.match(r'^https?://[A-Za-z0-9][A-Za-z0-9._~:/-]*$', str(repository.get('url')))
+                and re.match(r'^[a-z][a-z0-9-]*$', str(repository.get('suite')))
+                and isinstance(repository.get('key'), str) for repository in self.repositories)):
+            raise Failure('bad_parameters', '"repositories" must list repositories, each with its url, suite '
+                                            'and key', EXIT_FAILED)
         self.env = dict(os.environ, DEBIAN_FRONTEND='noninteractive', PYTHONUNBUFFERED='1',
                         DEB_BUILD_OPTIONS='nocheck')
         self.stages, self.artifacts, self.built, self.warnings = [], [], [], []
@@ -296,6 +310,14 @@ class ToolJob:
     def install(self):
         """The packages have to install together, on this release at least."""
         debs = sorted(glob.glob(os.path.join(OUT_DIR, 'packages', '*.deb')))
+        # What these packages need of the other tools comes from where
+        # those were published. Only now: the build saw none of it.
+        for number, repository in enumerate(self.repositories):
+            key_path = '/usr/share/keyrings/tools-%d.asc' % number
+            with open(key_path, 'w') as f:
+                f.write(repository['key'])
+            with open('/etc/apt/sources.list.d/tools-%d.list' % number, 'w') as f:
+                f.write('deb [signed-by=%s] %s %s main\n' % (key_path, repository['url'], repository['suite']))
         if run(['apt-get', 'update'], env=self.env) != 0 or run(
                 ['apt-get', 'install', '-y', '--no-install-recommends'] + debs, env=self.env) != 0:
             raise Failure('build_failed', 'the packages that were built do not install', EXIT_FAILED)
