@@ -34,8 +34,8 @@ RUN apt-get update \
 RUN locale-gen en_US.UTF-8
 ENV LANG=en_US.UTF-8
 
-# The tools a job runs, such as colcon, vcstool, catkin_pkg, rosdep and
-# rosdoc2, are not in this image. They are tool packages, which the build
+# The tools a job runs, such as colcon, vcstool, catkin_pkg, rosdep, dyndeb
+# and rosdoc2, are not in this image. They are tool packages, which the build
 # system builds and publishes itself: a job installs them from the
 # repository it names when it starts. So this image is the same wherever
 # it is built, needs no package repository but the distribution's, and
@@ -77,24 +77,20 @@ RUN apt-get update \
         sudo \
     && rm -rf /var/lib/apt/lists/*
 
-# An environment for what a job installs with pip. It sees the system's
-# packages, because the tools a job installs are among them and what is
-# built needs them.
+# An environment of the job's own, which sees the system's packages: the
+# tools a job installs are among them, and what is built needs them.
 RUN python3 -m venv --system-site-packages /opt/ci
 ENV PATH=/opt/ci/bin:$PATH
 
-# What a package build needs: the Debian packaging tools, and dyndeb, which
-# writes a ROS package's debian directory from its package.xml. dyndeb is
-# the test project's own, at a fixed commit and without its dependencies:
-# those are tool packages.
+# What a package build needs: the Debian packaging tools. dyndeb, which
+# writes a ROS package's debian directory from its package.xml, is a tool
+# package like the others and is installed when the job starts.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         debhelper \
         dh-python \
         fakeroot \
     && rm -rf /var/lib/apt/lists/*
-RUN /opt/ci/bin/pip install --no-cache-dir --no-deps \
-        https://github.com/ros2ci-test-ros-world/dyndeb/archive/17d19d8cebd4e8a893439c3151bf23322335d767.zip
 
 # The job scripts: what runs in the container for each kind of job. Last,
 # because they change most often and everything above stays cached.

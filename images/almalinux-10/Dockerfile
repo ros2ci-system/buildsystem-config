@@ -55,8 +55,8 @@ RUN dnf install -y \
         python3-vcstool \
     && dnf clean all
 
-# An environment for what is installed with pip. It sees the system's
-# packages, because what is built needs them.
+# An environment of the job's own, which sees the system's packages,
+# because what is built needs them.
 RUN python3 -m venv --system-site-packages /opt/ci
 ENV PATH=/opt/ci/bin:$PATH
 
@@ -65,23 +65,25 @@ ENV PATH=/opt/ci/bin:$PATH
 # which is what build.ros2.org builds RHEL 10 packages with. It has two
 # halves, kept at the same version:
 #
-# - bloom itself, which writes a package's spec file from its package.xml.
-#   Installed without dependencies; they are the packages beside it.
+# - bloom itself, which writes a package's spec file from its package.xml;
 # - the bloom-rpm-macros package, whose macros resolve a package's
-#   dependencies through rosdep while rpmbuild runs. It is a tool
-#   package, which the build system builds and publishes itself: a job
-#   installs it from the repository it names when it starts, so it is
-#   not in this image. What it needs of the distribution is: rosdep,
-#   which is the distribution's own here.
+#   dependencies through rosdep while rpmbuild runs.
+#
+# Both are tool packages, which the build system builds and publishes
+# itself: a job installs them from the repository it names when it
+# starts, so they are not in this image. What they need of the
+# distribution is, rosdep among it, which is the distribution's own here.
 RUN dnf install -y \
         createrepo_c \
         python3-dateutil \
         python3-empy \
         python3-packaging \
+        python3-pyyaml \
         python3-rosdep \
+        python3-setuptools \
+        python3-tomli-w \
         rpm-build \
     && dnf clean all
-RUN /opt/ci/bin/pip install --no-cache-dir --no-deps bloom==0.14.4
 
 # The job scripts: what runs in the container for each kind of job. Last,
 # because they change most often and everything above stays cached.

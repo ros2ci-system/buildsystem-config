@@ -15,9 +15,11 @@ FROM docker.io/library/almalinux:10
 
 # The RPM macros for Python are there because specs use them in the
 # names of the packages they need. createrepo_c describes what was built
-# for a repository.
+# for a repository. The dnf plugins are there for "dnf builddep", which
+# installs what a spec says its build needs.
 RUN dnf install -y \
         createrepo_c \
+        dnf-plugins-core \
         glibc-langpack-en \
         python3 \
         python3-rpm-macros \

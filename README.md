@@ -129,10 +129,28 @@ The release check and the source archive job take the parameter too, with
 `repository_url` beside their job in the reconciler's settings to say where
 from.
 
+A job description that a person writes names the repository by its address
+alone. The coordinator adds its own key to a repository that has none when
+the job is submitted:
+
+```json
+"parameters": {
+  "repositories": [{"url": "http://coordinator:8445/rolling-resolute/testing"}],
+  "tool_packages": ["python3-colcon-common-extensions", "python3-vcstool", "python3-rosdep"]
+}
+```
+
+`jobs/workspace.json` is such a description: it builds and tests a workspace
+from a repos file on the Ubuntu image, with colcon, vcstool and rosdep
+installed from the testing stage when the job starts. `ci-admin submit --pool
+<pool> --os linux --arch amd64 --job jobs/workspace.json` runs it. On RHEL
+those tools are the distribution's own and are in the image.
+
 ## Releases
 
 `jobs/release-check.json` and `jobs/source-archive.json` describe the two jobs
-a release goes through before anything is built. `ci-admin release` runs them
+a release goes through before anything is built. Both name the repository
+their tools come from, catkin_pkg and rosdep, in the same way. `ci-admin release` runs them
 for a rosdistro commit and adds their parameters:
 
 ```

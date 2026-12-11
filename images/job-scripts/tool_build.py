@@ -38,7 +38,8 @@ packages are.
 for one of its own, so the spec is kept in the rosdistro and comes as a
 parameter. The job runs ``rpmbuild`` on it with the source tarball as
 its one source, which leaves one package for every architecture and its
-source package. This needs an image with ``rpmbuild``; the other kinds
+source package. What the spec's ``BuildRequires`` name is installed
+first, from the distribution. This needs an image with ``rpmbuild``; the other kinds
 need one with stdeb.
 
 Inputs: the source tarball, as the source archive job made it; none for
@@ -102,7 +103,7 @@ import time
 
 from core_workspace import EXIT_FAILED, EXIT_INFRASTRUCTURE, EXIT_OK
 from core_workspace import Failure, IN_DIR, JOB_DIR, OUT_DIR
-from core_workspace import run, section
+from core_workspace import retry, run, section
 from package_build import control_fields, output_of, rpm_repository_metadata, sha256_of
 
 WORK = '/ws'
@@ -373,6 +374,13 @@ class ToolJob:
             raise Failure('bad_source', 'the spec must have one source, which is the project at its tag',
                           EXIT_FAILED)
         shutil.copy(archive, os.path.join(top, 'SOURCES', sources[0].rsplit('/', 1)[-1]))
+        # What the spec says its build needs, of the distribution.
+        if re.search(r'^BuildRequires\s*:', parsed.stdout, re.M | re.I):
+            if retry(3, ['dnf', 'builddep', '-y'] + [
+                    option for define in defines[1::2] for option in ('-D', define)] + [spec],
+                    env=self.env) != 0:
+                raise Failure('dependencies_failed', 'what the spec needs to be built could not be installed',
+                              EXIT_INFRASTRUCTURE)
         code = run(['rpmbuild'] + defines + ['-ba', spec], env=self.env)
         if code != 0:
             raise Failure('build_failed', 'the build of the package failed', EXIT_FAILED)

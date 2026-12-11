@@ -5,9 +5,21 @@
       "build_file": "ubuntu-26.04/Dockerfile"
     }
   },
-  "command": ["/opt/ci/bin/python", "/opt/job-scripts/release.py"],
+  "command": [
+    "/opt/ci/bin/python",
+    "/opt/job-scripts/release.py"
+  ],
   "parameters": {
-    "job": "release_check"
+    "job": "release_check",
+    "repositories": [
+      {
+        "url": "http://coordinator:8445/rolling-resolute/building"
+      }
+    ],
+    "tool_packages": [
+      "python3-catkin-pkg-modules",
+      "python3-rosdep"
+    ]
   },
   "timeout_seconds": 1800
 }

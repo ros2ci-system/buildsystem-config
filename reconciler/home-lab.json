@@ -148,10 +148,11 @@
             "python3-catkin-pkg-modules",
             "python3-colcon-common-extensions",
             "python3-colcon-ros-domain-id-coordinator",
+            "python3-dyndeb",
             "python3-rosdep",
             "python3-rosdistro-modules",
-            "python3-rospkg-modules",
             "python3-rosdoc2",
+            "python3-rospkg-modules",
             "python3-vcstool"
           ]
         },
@@ -197,7 +198,8 @@
         ],
         "parameters": {
           "tool_packages": [
-            "bloom-rpm-macros"
+            "bloom-rpm-macros",
+            "python3-bloom"
           ]
         },
         "timeout_seconds": 3600

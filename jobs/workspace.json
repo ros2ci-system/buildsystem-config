@@ -1,0 +1,33 @@
+{
+  "image": {
+    "build": {
+      "context": "stored:images.tar",
+      "build_file": "ubuntu-26.04/Dockerfile"
+    }
+  },
+  "command": [
+    "/opt/ci/bin/python",
+    "/opt/job-scripts/core_workspace.py"
+  ],
+  "parameters": {
+    "rosdistro": "rolling",
+    "repositories": [
+      {
+        "url": "http://coordinator:8445/rolling-resolute/testing"
+      }
+    ],
+    "tool_packages": [
+      "python3-colcon-common-extensions",
+      "python3-colcon-ros-domain-id-coordinator",
+      "python3-rosdep",
+      "python3-vcstool"
+    ]
+  },
+  "inputs": [
+    {
+      "name": "workspace.repos",
+      "url": "https://raw.githubusercontent.com/ros2ci-test-ros-world/workspace/main/small.repos"
+    }
+  ],
+  "timeout_seconds": 14400
+}
