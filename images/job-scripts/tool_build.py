@@ -27,7 +27,15 @@ today refuse what those of its time let pass:
   unit tests over the installed modules, which takes a module such as
   ``catkin_pkg.cli.test_changelog`` for one.
 
-Inputs: the source tarball, as the source archive job made it.
+**A binary** is a set of package files that cannot be built here,
+because their source is not public. With ``fetch`` the job builds
+nothing: it fetches each file, checks it against the hash it must have
+and against the name, version and architecture it is said to hold, and
+hands the files over unchanged, described for a repository as built
+packages are.
+
+Inputs: the source tarball, as the source archive job made it; none for
+a binary.
 
 Parameters (``params.json``):
 
@@ -47,6 +55,10 @@ Parameters (``params.json``):
     place of the ``Upstream-Version-Suffix`` of ``stdeb.cfg``. Optional;
     for a package that has to rank above one of the same name and
     version that a distribution has of its own.
+``fetch``
+    For a binary, in place of a build: the package files to fetch, a
+    list of objects with ``url``, ``sha256``, ``name``, ``version`` and
+    ``architecture``.
 ``packages``
     The packages the build must leave, as the release check told them
     from the source: a list of objects with ``name`` and ``version``.
@@ -75,7 +87,7 @@ import sys
 import tarfile
 import time
 
-from core_workspace import EXIT_FAILED, EXIT_OK
+from core_workspace import EXIT_FAILED, EXIT_INFRASTRUCTURE, EXIT_OK
 from core_workspace import Failure, IN_DIR, JOB_DIR, OUT_DIR
 from core_workspace import run, section
 from package_build import control_fields, output_of, sha256_of
@@ -112,6 +124,14 @@ class ToolJob:
                 isinstance(self.suffix, str) and DEBIAN_VERSION.match(self.suffix)):
             raise Failure('bad_parameters', '"upstream_version_suffix" must be a part of a Debian version',
                           EXIT_FAILED)
+        self.fetch = params.get('fetch')
+        if self.fetch is not None and not (isinstance(self.fetch, list) and self.fetch and all(
+                isinstance(one, dict) and all(isinstance(one.get(key), str) for key in (
+                    'url', 'sha256', 'name', 'version', 'architecture'))
+                and re.match(r'^https?://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]+)?(/[A-Za-z0-9._~+-]+)+\.deb$', one['url'])
+                and re.match(r'^[0-9a-f]{64}$', one['sha256']) for one in self.fetch)):
+            raise Failure('bad_parameters', '"fetch" must list package files, each with its url, sha256, name, '
+                                            'version and architecture', EXIT_FAILED)
         self.wanted_version = params.get('version')
         if self.wanted_version is not None and not (
                 isinstance(self.wanted_version, str) and VERSION.match(self.wanted_version)):
@@ -302,6 +322,48 @@ class ToolJob:
                     ', '.join('%s %s' % pair for pair in built),
                     ', '.join('%s %s' % pair for pair in expected)), EXIT_FAILED)
 
+    def fetch_packages(self):
+        """Fetch the package files of a binary, and see that they are what was asked for."""
+        import hashlib
+        import urllib.error
+        import urllib.request
+
+        packages = os.path.join(OUT_DIR, 'packages')
+        os.makedirs(packages, exist_ok=True)
+        self.version = self.wanted_version or ''
+        for one in self.fetch:
+            name = one['url'].rsplit('/', 1)[1]
+            path = os.path.join(packages, name)
+            if os.path.exists(path):
+                raise Failure('bad_parameters', 'two of the files are named %s' % name, EXIT_FAILED)
+            print('%s' % one['url'], flush=True)
+            for attempt in (1, 2, 3):
+                digest = hashlib.sha256()
+                try:
+                    with urllib.request.urlopen(one['url'], timeout=120) as response, open(path, 'wb') as f:
+                        for block in iter(lambda: response.read(1 << 20), b''):
+                            digest.update(block)
+                            f.write(block)
+                    break
+                except urllib.error.HTTPError as e:
+                    raise Failure('fetch_failed', '%s: %s' % (one['url'], e), EXIT_FAILED)
+                except OSError as e:
+                    if attempt == 3:
+                        raise Failure('fetch_failed', '%s: %s' % (one['url'], e), EXIT_INFRASTRUCTURE)
+                    time.sleep(10 * attempt)
+            if digest.hexdigest() != one['sha256']:
+                raise Failure('fetch_failed', '%s has the SHA-256 %s, not %s: it is not the file that was '
+                                              'listed' % (name, digest.hexdigest(), one['sha256']), EXIT_FAILED)
+            fields = dict(control_fields(output_of(['dpkg-deb', '-f', path])))
+            said = (fields.get('Package'), fields.get('Version'), fields.get('Architecture'))
+            if said != (one['name'], one['version'], one['architecture']):
+                raise Failure('fetch_failed', '%s holds %s %s for %s, not what its name says' % (
+                    (name,) + tuple(str(part) for part in said)), EXIT_FAILED)
+            print('%10d  %s %s' % (os.path.getsize(path), said[0], said[1]), flush=True)
+            self.artifacts.append({'name': 'packages/' + name, 'bytes': os.path.getsize(path),
+                                   'sha256': one['sha256']})
+            self.built.append({'package': said[0], 'version': said[1], 'section': ''})
+
     def expected_upstream(self, build):
         """The project's version as the package carries it."""
         get = lambda option: self.config.get(build['section'], option, fallback='').strip()  # noqa: E731
@@ -334,8 +396,11 @@ class ToolJob:
     def main(self):
         status, message, code = 'success', '', EXIT_OK
         try:
-            self.stage('Unpack the source', self.unpack)
-            self.stage('Build', self.build)
+            if self.fetch is not None:
+                self.stage('Fetch the package files', self.fetch_packages)
+            else:
+                self.stage('Unpack the source', self.unpack)
+                self.stage('Build', self.build)
             self.stage('Collect', self.collect)
         except Failure as failure:
             status, message, code = failure.status, str(failure), failure.code

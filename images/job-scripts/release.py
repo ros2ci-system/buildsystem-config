@@ -108,6 +108,23 @@ reports them under ``tools``. **The tool archive job**
 (``"job": "tool_archive"``) makes the tarball of one tool, as the source
 archive job does for a release.
 
+**Binaries.** The same file may list packages that cannot be built,
+because their source is not public, under ``binaries``::
+
+    binaries:
+      rti-connext-dds-7.7.0:
+        version: 7.7.0.0
+        packages:
+        - url: http://repo.example/pool/rti-connext-dds-7.7.0-lib_7.7.0.0-1_amd64.deb
+          sha256: 0f...
+
+``version`` names this set of files. Each package is a Debian package
+file at an address, with the SHA-256 it must have; its name, version
+and architecture are those in its file name, as Debian writes one. The
+files are fetched once, checked against their hashes, and published
+unchanged. The release check fetches nothing: it sees that each entry
+is written properly and reports the entries under ``binaries``.
+
 Parameters of the release check:
 
 ``rosdistro``
@@ -199,6 +216,13 @@ DEBIAN_NAME = re.compile(r'^[a-z0-9][a-z0-9+.-]+$')
 DEFAULT_TOOLS_FILE = 'tools.yaml'
 # What a tool's entry may say in place of its stdeb.cfg.
 TOOL_OVERRIDES = ('debian_version', 'upstream_version_suffix')
+# The address of a file that is checked against a hash after it is
+# fetched, so http will do, and a Debian package's file name.
+FILE_URL = re.compile(r'^https?://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]+)?(/[A-Za-z0-9._~+-]+)+$')
+DEB_FILE = re.compile(r'^([a-z0-9][a-z0-9+.-]+)_([0-9][0-9A-Za-z.+~-]{0,63})_([a-z0-9]+)\.deb$')
+SHA256 = re.compile(r'^[0-9a-f]{64}$')
+# The architectures a binary may be for: the one the tools are built on.
+BINARY_ARCHITECTURES = ('all', 'amd64')
 
 GIT_ENV = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1')
 
@@ -560,17 +584,50 @@ def load_tools(rosdistro_url, tools_file):
     try:
         loaded = yaml.safe_load(text)
         tools = loaded.get('tools', {}) if isinstance(loaded, dict) else None
-        if not isinstance(tools, dict) or set(loaded) - {'tools'}:
-            raise ValueError('it must hold "tools", by name, and nothing else')
+        binaries = loaded.get('binaries', {}) if isinstance(loaded, dict) else None
+        if not isinstance(tools, dict) or not isinstance(binaries, dict) or set(loaded) - {'tools', 'binaries'}:
+            raise ValueError('it must hold "tools" and "binaries", each by name, and nothing else')
     except (yaml.YAMLError, ValueError) as e:
         raise Failure('bad_rosdistro', '%s cannot be read: %s' % (tools_file, e), EXIT_FAILED)
-    return tools
+    return tools, binaries
+
+
+def read_binary(name, entry):
+    """One entry of the binaries of the tools file: (binary, problem)."""
+    if not NAME.match(str(name)) or str(name) != str(name).lower():
+        return None, 'the name is not usable: letters in lower case, digits, dashes and underscores'
+    if not isinstance(entry, dict) or set(entry) - {'version', 'packages'}:
+        return None, 'a binary has "version" and "packages", and nothing else'
+    version = str(entry.get('version', ''))
+    if not VERSION.match(version):
+        return None, 'the binary needs a "version" such as 1.2.3, not %r' % version
+    listed = entry.get('packages')
+    if not isinstance(listed, list) or not listed:
+        return None, 'the binary needs "packages": each a package file, with its "url" and "sha256"'
+    packages = []
+    for one in listed:
+        if not isinstance(one, dict) or set(one) != {'url', 'sha256'} or not isinstance(one['url'], str) \
+                or not FILE_URL.match(one['url']) or not SHA256.match(str(one['sha256'])):
+            return None, 'each package of a binary has a "url", an http or https address, and a "sha256", ' \
+                         'and nothing else'
+        file_name = DEB_FILE.match(one['url'].rsplit('/', 1)[1])
+        if not file_name:
+            return None, '%s is not the address of a Debian package file' % one['url']
+        if file_name.group(3) not in BINARY_ARCHITECTURES:
+            return None, '%s is for %s, and a binary can be for %s' % (
+                one['url'].rsplit('/', 1)[1], file_name.group(3), ' or '.join(BINARY_ARCHITECTURES))
+        packages.append({'name': file_name.group(1), 'version': file_name.group(2),
+                         'architecture': file_name.group(3), 'url': one['url'], 'sha256': one['sha256']})
+    names = [package['name'] for package in packages]
+    if len(set(names)) != len(names):
+        return None, 'the binary lists a package more than once'
+    return {'name': str(name), 'version': version, 'packages': sorted(packages, key=lambda p: p['name'])}, None
 
 
 def read_tool(name, entry):
     """One entry of the tools file: (tool, problem)."""
-    if not NAME.match(str(name)):
-        return None, 'the name is not usable'
+    if not NAME.match(str(name)) or str(name) != str(name).lower():
+        return None, 'the name is not usable: letters in lower case, digits, dashes and underscores'
     if not isinstance(entry, dict) or set(entry) - {'url', 'version', 'tags'} - set(TOOL_OVERRIDES):
         return None, 'a tool has "url", "version", "tags", "debian_version" and "upstream_version_suffix", ' \
                      'and nothing else'
@@ -660,13 +717,14 @@ def tool_packages(directory, tool):
 
 def check_tools(params, rosdistro_url, problem):
     """
-    Looks at each tool of the rosdistro: (tools, moved tags). ``problem``
-    takes what is wrong, as (name, message).
+    Looks at each tool and each binary of the rosdistro: (tools, moved
+    tags, binaries). ``problem`` takes what is wrong, as (name, message).
     """
-    entries = load_tools(rosdistro_url, params.get('tools_file', DEFAULT_TOOLS_FILE))
-    if entries is None:
+    loaded = load_tools(rosdistro_url, params.get('tools_file', DEFAULT_TOOLS_FILE))
+    if loaded is None:
         print('The rosdistro has no file of tool packages.')
-        return [], []
+        return [], [], []
+    entries, binary_entries = loaded
     archived = {(known['name'], known['version']): known for known in params.get('archived_tools', [])}
     tools, moved, made_by = [], [], {}
     for name, entry in sorted(entries.items(), key=lambda item: str(item[0])):
@@ -717,7 +775,23 @@ def check_tools(params, rosdistro_url, problem):
                 problem(name, 'the tool %s makes a package named %s too' % (other, package['name']))
                 if record['state'] == 'new':
                     record['state'] = 'failed'
-    return tools, moved
+    # The binaries are only read here; nothing of them is fetched.
+    binaries = []
+    for name, entry in sorted(binary_entries.items(), key=lambda item: str(item[0])):
+        binary, message = read_binary(name, entry)
+        if message:
+            problem(str(name), message)
+            continue
+        if name in entries:
+            problem(name, 'it is the name of a tool and of a binary')
+            continue
+        for package in binary['packages']:
+            other = made_by.setdefault(package['name'], name)
+            if other != name:
+                problem(name, '%s makes a package named %s too' % (other, package['name']))
+        binaries.append(binary)
+        print('%s %s: %d package files.' % (name, binary['version'], len(binary['packages'])))
+    return tools, moved, binaries
 
 
 def tool_archive(params):
@@ -972,7 +1046,7 @@ def release_check(params):
         record.pop('listed', None)
 
     section('Look at each tool')
-    tools, moved_tools = check_tools(
+    tools, moved_tools, binaries = check_tools(
         params, rosdistro_url,
         lambda name, message: (problems.append({'repository': None, 'tool': name, 'package': None,
                                                 'message': message}),
@@ -984,6 +1058,7 @@ def release_check(params):
         'targets': targets,
         'releases': releases,
         'tools': tools,
+        'binaries': binaries,
         'problems': problems,
         'moved_tags': moved,
         'moved_tool_tags': moved_tools,
