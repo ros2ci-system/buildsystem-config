@@ -20,8 +20,9 @@ own and carry nothing of a target: ``<version>-<Debian-Version>``.
 Two things differ from the release tool, because the packaging tools of
 today refuse what those of its time let pass:
 
-- A maintainer without an address is replaced by the author. dpkg does
-  not accept a changelog without an address.
+- A maintainer without an address is replaced by the author, and of
+  several authors the first is named. dpkg does not accept a changelog
+  without an address, or with more than one.
 - The packaging does not run tests. What it would run is a search for
   unit tests over the installed modules, which takes a module such as
   ``catkin_pkg.cli.test_changelog`` for one.
@@ -232,6 +233,11 @@ class ToolJob:
                 raise Failure('bad_source', 'Debian-Version %r cannot be used' % debian_version, EXIT_FAILED)
             if maintainer in UNSET or address in UNSET:
                 maintainer, address = author, author_address
+            # Several people, as rosdistro names its authors, with their
+            # addresses in the same order: the first of them. dpkg takes
+            # one name and one address.
+            if ',' in address:
+                maintainer, address = maintainer.split(',')[0].strip(), address.split(',')[0].strip()
             if maintainer in UNSET or address in UNSET or not re.match(r'^[^<>\n]+$', maintainer) \
                     or not re.match(r'^[^<>\s]+@[^<>\s]+$', address):
                 raise Failure('bad_source', 'setup.py names neither a maintainer nor an author with an address',
