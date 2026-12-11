@@ -41,22 +41,26 @@ Parameters (``params.json``):
     The Debian version to give every package, in place of the one in
     ``stdeb.cfg``. Optional; for a package that has to be made again
     from the same source.
+``upstream_version_suffix``
+    What follows the project's version in every package's version, in
+    place of the ``Upstream-Version-Suffix`` of ``stdeb.cfg``. Optional;
+    for a package that has to rank above one of the same name and
+    version that a distribution has of its own.
 ``packages``
     The packages the build must leave, as the release check told them
     from the source: a list of objects with ``name`` and ``version``.
     Optional. A build that leaves other packages, or other versions,
     fails.
 
-``repositories``
-    Where the tool packages that were built before are, for the check
-    that what was built installs: a list of objects with ``url``,
-    ``suite`` and ``key``, the repository's public key in ASCII armor.
-    Optional. Nothing is built against them.
-
 Results: ``packages/`` with the binary and source packages,
 ``repo-metadata.json`` describing them for a repository, and
 ``results.json``, which lists each package with its version under
 ``built``.
+
+The packages are not installed here to see that they install. This image
+is the oldest release they are for, and what they need of a newer
+release's own packages need not exist on it: Ubuntu 22.04 has no colcon
+of its own, and Ubuntu 26.04 supplies four parts of it.
 """
 
 import configparser
@@ -102,6 +106,11 @@ class ToolJob:
         if self.debian_version is not None and not (
                 isinstance(self.debian_version, str) and DEBIAN_VERSION.match(self.debian_version)):
             raise Failure('bad_parameters', '"debian_version" must be a Debian version', EXIT_FAILED)
+        self.suffix = params.get('upstream_version_suffix')
+        if self.suffix is not None and not (
+                isinstance(self.suffix, str) and DEBIAN_VERSION.match(self.suffix)):
+            raise Failure('bad_parameters', '"upstream_version_suffix" must be a part of a Debian version',
+                          EXIT_FAILED)
         self.wanted_version = params.get('version')
         if self.wanted_version is not None and not (
                 isinstance(self.wanted_version, str) and VERSION.match(self.wanted_version)):
@@ -112,14 +121,6 @@ class ToolJob:
                 and isinstance(package.get('version'), str) for package in self.expected)):
             raise Failure('bad_parameters', '"packages" must list packages, each with its name and version',
                           EXIT_FAILED)
-        self.repositories = params.get('repositories', [])
-        if not (isinstance(self.repositories, list) and all(
-                isinstance(repository, dict)
-                and re.match(r'^https?://[A-Za-z0-9][A-Za-z0-9._~:/-]*$', str(repository.get('url')))
-                and re.match(r'^[a-z][a-z0-9-]*$', str(repository.get('suite')))
-                and isinstance(repository.get('key'), str) for repository in self.repositories)):
-            raise Failure('bad_parameters', '"repositories" must list repositories, each with its url, suite '
-                                            'and key', EXIT_FAILED)
         self.env = dict(os.environ, DEBIAN_FRONTEND='noninteractive', PYTHONUNBUFFERED='1',
                         DEB_BUILD_OPTIONS='nocheck')
         self.stages, self.artifacts, self.built, self.warnings = [], [], [], []
@@ -154,8 +155,7 @@ class ToolJob:
             raise Failure('bad_source', 'the source has no setup.py with a stdeb.cfg beside it at its top',
                           EXIT_FAILED)
         self.tree = tops[0]
-        if os.path.exists(os.path.join(self.tree, 'debian')):
-            raise Failure('bad_source', 'the project has a debian directory of its own', EXIT_FAILED)
+        self.check_debian_directory()
         config = configparser.RawConfigParser()
         try:
             config.read(os.path.join(self.tree, 'stdeb.cfg'))
@@ -165,6 +165,21 @@ class ToolJob:
         print('Found %s in %s, with %s.' % (
             self.project, os.path.relpath(self.tree, SOURCE_DIR) or '.',
             'the sections ' + ', '.join(config.sections()) if config.sections() else 'no sections'))
+
+    def check_debian_directory(self):
+        """
+        A project may bring patches for its packaging, in debian/patches,
+        as several parts of colcon do: stdeb applies them. Anything else
+        in a debian directory would be packaging of the project's own,
+        which is not what is built here.
+        """
+        debian = os.path.join(self.tree, 'debian')
+        if not os.path.lexists(debian):
+            return
+        inside = sorted(os.listdir(debian)) if os.path.isdir(debian) and not os.path.islink(debian) else None
+        if inside != ['patches']:
+            raise Failure('bad_source', 'the project has a debian directory of its own, with more than patches',
+                          EXIT_FAILED)
 
     def setup(self, settings, *questions):
         """What the project's setup.py answers, a line for each question."""
@@ -221,7 +236,8 @@ class ToolJob:
                     or not re.match(r'^[^<>\s]+@[^<>\s]+$', address):
                 raise Failure('bad_source', 'setup.py names neither a maintainer nor an author with an address',
                               EXIT_FAILED)
-            builds.append({'section': name, 'settings': settings, 'project': project,
+            suffix = self.suffix if self.suffix is not None else get('Upstream-Version-Suffix')
+            builds.append({'section': name, 'settings': settings, 'project': project, 'suffix': suffix,
                            'source': 'python3-' + debian_name(project), 'debian_version': debian_version,
                            'maintainer': '%s <%s>' % (maintainer, address)})
         if not builds:
@@ -241,7 +257,9 @@ class ToolJob:
                         'sdist_dsc', '--source', build['source'],
                         '--with-python3', 'true', '--with-python2', 'false',
                         '--force-x-python3-version', '--debian-version', build['debian_version'],
-                        '--maintainer', build['maintainer'], 'bdist_deb'],
+                        '--maintainer', build['maintainer']]
+                       + (['--upstream-version-suffix', build['suffix']] if build['suffix'] else [])
+                       + ['bdist_deb'],
                        cwd=self.tree, env=dict(self.env, **build['settings']))
             if code != 0:
                 raise Failure('build_failed', 'the build of %s failed' % build['source'], EXIT_FAILED)
@@ -282,7 +300,7 @@ class ToolJob:
         """The project's version as the package carries it."""
         get = lambda option: self.config.get(build['section'], option, fallback='').strip()  # noqa: E731
         forced = get('Forced-Upstream-Version')
-        return forced or get('Upstream-Version-Prefix') + self.version + get('Upstream-Version-Suffix')
+        return forced or get('Upstream-Version-Prefix') + self.version + build['suffix']
 
     def collect(self):
         packages = os.path.join(OUT_DIR, 'packages')
@@ -307,28 +325,12 @@ class ToolJob:
             f.write('\n')
         print('Described %d packages for a repository.' % len(described))
 
-    def install(self):
-        """The packages have to install together, on this release at least."""
-        debs = sorted(glob.glob(os.path.join(OUT_DIR, 'packages', '*.deb')))
-        # What these packages need of the other tools comes from where
-        # those were published. Only now: the build saw none of it.
-        for number, repository in enumerate(self.repositories):
-            key_path = '/usr/share/keyrings/tools-%d.asc' % number
-            with open(key_path, 'w') as f:
-                f.write(repository['key'])
-            with open('/etc/apt/sources.list.d/tools-%d.list' % number, 'w') as f:
-                f.write('deb [signed-by=%s] %s %s main\n' % (key_path, repository['url'], repository['suite']))
-        if run(['apt-get', 'update'], env=self.env) != 0 or run(
-                ['apt-get', 'install', '-y', '--no-install-recommends'] + debs, env=self.env) != 0:
-            raise Failure('build_failed', 'the packages that were built do not install', EXIT_FAILED)
-
     def main(self):
         status, message, code = 'success', '', EXIT_OK
         try:
             self.stage('Unpack the source', self.unpack)
             self.stage('Build', self.build)
             self.stage('Collect', self.collect)
-            self.stage('Install what was built', self.install)
         except Failure as failure:
             status, message, code = failure.status, str(failure), failure.code
         tools = {

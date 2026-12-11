@@ -94,8 +94,11 @@ project says how it is packaged in the ``stdeb.cfg`` beside its
 ``setup.py``, as the real packages' release tool reads it: each section
 is one package, ``python3-`` and the section's name, with the version
 ``<version>-<Debian-Version>``. ``debian_version`` in the entry stands in
-place of the file's ``Debian-Version``, for a package that has to be made
-again from the same source. A tool package is built once, for every
+place of the file's ``Debian-Version``, and ``upstream_version_suffix`` in
+place of its ``Upstream-Version-Suffix``, which follows the project's
+version: for a package that has to be made again from the same source, or
+that has to rank above a package of the same name and version that a
+distribution has of its own. A tool package is built once, for every
 target, and carries nothing of a target in its version.
 
 The release check looks at each tool as it looks at a release: the tag
@@ -124,8 +127,8 @@ Parameters of the release check:
     ``tools.yaml``. A rosdistro without the file has no tool packages.
 ``archived_tools``
     The tools the source archive already holds: a list of objects with
-    ``name``, ``version``, ``url``, ``tag``, ``commit``, ``packages`` and
-    ``debian_version``.
+    ``name``, ``version``, ``url``, ``tag``, ``commit``, ``packages``,
+    ``debian_version`` and ``upstream_version_suffix``.
 ``targets``
     The targets to resolve keys for: a list of objects with ``os``,
     ``version``, ``required`` and ``skip_keys``, the keys that builds for
@@ -137,8 +140,8 @@ and ``repository``, ``url``, ``version``, ``tag``, ``commit``,
 ``skip`` and ``build`` as the release check reported them.
 
 Parameters of the tool archive job: ``name``, ``url``, ``version``,
-``tag``, ``commit`` and ``debian_version`` as the release check reported
-them.
+``tag``, ``commit``, ``debian_version`` and ``upstream_version_suffix`` as
+the release check reported them.
 """
 
 import configparser
@@ -194,6 +197,8 @@ VERSION_PART = re.compile(r'^[0-9A-Za-z.+~]{0,32}$')
 # A Debian package name, as a dependency names one.
 DEBIAN_NAME = re.compile(r'^[a-z0-9][a-z0-9+.-]+$')
 DEFAULT_TOOLS_FILE = 'tools.yaml'
+# What a tool's entry may say in place of its stdeb.cfg.
+TOOL_OVERRIDES = ('debian_version', 'upstream_version_suffix')
 
 GIT_ENV = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1')
 
@@ -566,8 +571,9 @@ def read_tool(name, entry):
     """One entry of the tools file: (tool, problem)."""
     if not NAME.match(str(name)):
         return None, 'the name is not usable'
-    if not isinstance(entry, dict) or set(entry) - {'url', 'version', 'tags', 'debian_version'}:
-        return None, 'a tool has "url", "version", "tags" and "debian_version", and nothing else'
+    if not isinstance(entry, dict) or set(entry) - {'url', 'version', 'tags'} - set(TOOL_OVERRIDES):
+        return None, 'a tool has "url", "version", "tags", "debian_version" and "upstream_version_suffix", ' \
+                     'and nothing else'
     url, version = entry.get('url'), str(entry.get('version', ''))
     if not isinstance(url, str) or not URL.match(url):
         return None, 'the tool needs a "url": the https address of the source repository'
@@ -580,13 +586,15 @@ def read_tool(name, entry):
     tag = template.replace('{version}', version)
     if not TAG.match(tag) or '..' in tag:
         return None, 'the tag %r is not usable' % tag
-    debian_version = entry.get('debian_version')
-    if debian_version is not None:
-        debian_version = str(debian_version)
-        if not DEBIAN_VERSION.match(debian_version):
-            return None, '"debian_version" must be the part of a Debian version after the dash'
-    return {'name': str(name), 'url': url, 'version': version, 'tag': tag,
-            'debian_version': debian_version}, None
+    overrides = {}
+    for override in TOOL_OVERRIDES:
+        value = entry.get(override)
+        if value is not None:
+            value = str(value)
+            if not DEBIAN_VERSION.match(value):
+                return None, '"%s" must be a part of a Debian version, such as 100 or +upstream' % override
+        overrides[override] = value
+    return dict({'name': str(name), 'url': url, 'version': version, 'tag': tag}, **overrides), None
 
 
 def tool_packages(directory, tool):
@@ -599,8 +607,12 @@ def tool_packages(directory, tool):
     for needed in ('setup.py', 'stdeb.cfg'):
         if not os.path.isfile(os.path.join(directory, needed)):
             return [], ['the source has no %s at its top' % needed]
-    if os.path.exists(os.path.join(directory, 'debian')):
-        return [], ['the source has a debian directory of its own']
+    # Patches for the packaging are the project's to bring, as several
+    # parts of colcon do. Anything else would be packaging of its own.
+    debian = os.path.join(directory, 'debian')
+    if os.path.lexists(debian) and (os.path.islink(debian) or not os.path.isdir(debian)
+                                    or sorted(os.listdir(debian)) != ['patches']):
+        return [], ['the source has a debian directory of its own, with more than patches']
     config = configparser.RawConfigParser()
     try:
         with open(os.path.join(directory, 'stdeb.cfg'), errors='replace') as f:
@@ -621,7 +633,8 @@ def tool_packages(directory, tool):
             problems.append('the section %s of stdeb.cfg does not name a package' % section_name)
             continue
         debian_version = tool['debian_version'] or get('Debian-Version', '1')
-        prefix, suffix = get('Upstream-Version-Prefix'), get('Upstream-Version-Suffix')
+        prefix = get('Upstream-Version-Prefix')
+        suffix = tool['upstream_version_suffix'] or get('Upstream-Version-Suffix')
         forced = get('Forced-Upstream-Version')
         if not DEBIAN_VERSION.match(debian_version) or not VERSION_PART.match(prefix) \
                 or not VERSION_PART.match(suffix) or (forced and not VERSION.match(forced)):
@@ -665,7 +678,7 @@ def check_tools(params, rosdistro_url, problem):
         record = dict(tool, commit=commit, packages=[], state='failed')
         tools.append(record)
         known = archived.get((name, tool['version']))
-        if known and known.get('debian_version') == tool['debian_version']:
+        if known and all(known.get(override) == tool[override] for override in TOOL_OVERRIDES):
             record.update(state='archived', commit=known['commit'], packages=known['packages'])
             for what, was, now in (('url', known.get('url'), tool['url']), ('tag', known.get('tag'), tool['tag'])):
                 if was is not None and was != now:
@@ -681,7 +694,7 @@ def check_tools(params, rosdistro_url, problem):
                 print('%s %s: archived, tag unchanged.' % (name, tool['version']))
         else:
             if known and commit != known['commit']:
-                message = message or ('its Debian version changed, so it has to be read again, but tag %s no '
+                message = message or ('how it is versioned changed, so it has to be read again, but tag %s no '
                                       'longer names the archived commit %s' % (tool['tag'], known['commit']))
             directory = os.path.join(WORK, 'check-tool', name)
             message = message or fetch_tag(tool['url'], tool['tag'], commit, directory)
@@ -710,7 +723,7 @@ def check_tools(params, rosdistro_url, problem):
 def tool_archive(params):
     tool, message = read_tool(params.get('name'), {
         'url': params.get('url'), 'version': params.get('version'), 'tags': {'release': '{version}'},
-        **({'debian_version': params['debian_version']} if params.get('debian_version') is not None else {})})
+        **{override: params[override] for override in TOOL_OVERRIDES if params.get(override) is not None}})
     tag, commit = params.get('tag', ''), params.get('commit', '')
     if message or not tool or not TAG.match(tag) or '..' in tag or not COMMIT.match(commit):
         raise Failure('bad_parameters', message or 'the tool is not described properly', EXIT_FAILED)
@@ -733,7 +746,8 @@ def tool_archive(params):
     tarball = os.path.join(OUT_DIR, 'source.tar.gz')
     size, sha256 = make_tarball(directory, commit, '%s-%s/' % (name, version), tarball)
     record = {'kind': 'tool', 'name': name, 'url': tool['url'], 'version': version, 'tag': tag,
-              'commit': commit, 'debian_version': tool['debian_version'], 'sha256': sha256, 'size': size,
+              'commit': commit, 'debian_version': tool['debian_version'],
+              'upstream_version_suffix': tool['upstream_version_suffix'], 'sha256': sha256, 'size': size,
               'packages': packages, 'rosdistro_url': params.get('rosdistro_url', '')}
     with open(os.path.join(OUT_DIR, 'record.json'), 'w') as f:
         json.dump(record, f, indent=1)
