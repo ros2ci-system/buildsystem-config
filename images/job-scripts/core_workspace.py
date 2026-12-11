@@ -16,9 +16,10 @@ It runs inside a job container and follows the worker's contract:
 
 The steps are the same on every platform:
 
-1. fetch the sources named by the repos file,
-2. bring the system up to date and install the workspace's dependencies
-   through rosdep,
+1. bring the system up to date, and install the tool packages the job
+   names from its repositories,
+2. fetch the sources named by the repos file, and install the workspace's
+   dependencies through rosdep,
 3. build with colcon,
 4. test with colcon, and collect each test's result.
 
@@ -503,8 +504,10 @@ class Job:
         self.exact_versions = []
         status, message, code = 'success', '', EXIT_OK
         try:
-            self.stage('Fetch the sources', self.fetch)
+            # First, because the tools that fetch the sources may be
+            # among what the job installs.
             self.stage('Bring the system up to date', self.update_system)
+            self.stage('Fetch the sources', self.fetch)
             self.stage('Install dependencies', self.install_dependencies)
             self.stage('Build', self.build)
             if self.test:
