@@ -38,6 +38,14 @@ Parameters, all optional:
     ``index-v4.yaml`` is.
 ``rosdep_rules``
     The rosdep rule files, as paths under ``rosdistro_url``.
+``repositories``
+    Package repositories to install from, beside the ones the image has:
+    a list of objects with ``url`` and ``key``, the repository's armored
+    public key.
+``tool_packages``
+    The packages of the tools the job itself runs, such as colcon and
+    vcstool, as a list of names. They are installed from the job's
+    repositories when it starts; the image does not hold them.
 ``resolution``
     ``system`` or ``conda``. Default: ``conda`` on Windows, else ``system``.
 ``packages_up_to``
@@ -101,6 +109,83 @@ def section(title):
     print('=' * 72, flush=True)
 
 
+def check_job_tools(repositories, packages):
+    """Whether a job's "repositories" and "tool_packages" are written properly."""
+    if not isinstance(repositories, list):
+        raise Failure('bad_parameters', '"repositories" must be a list', EXIT_FAILED)
+    for repository in repositories:
+        url = repository.get('url') if isinstance(repository, dict) else None
+        key = repository.get('key') if isinstance(repository, dict) else None
+        if not isinstance(url, str) or not re.match(r'^https?://[A-Za-z0-9][A-Za-z0-9._:/-]*$', url):
+            raise Failure('bad_parameters', 'a repository needs a "url" that is a plain http(s) URL',
+                          EXIT_FAILED)
+        if not isinstance(key, str) or not key.startswith('-----BEGIN PGP PUBLIC KEY BLOCK-----'):
+            raise Failure('bad_parameters', 'a repository needs a "key": its armored public key', EXIT_FAILED)
+    if not isinstance(packages, list) or not all(
+            isinstance(name, str) and re.match(r'^[A-Za-z0-9][A-Za-z0-9+._-]*$', name) for name in packages):
+        raise Failure('bad_parameters', '"tool_packages" must be a list of package names', EXIT_FAILED)
+
+
+def add_repository(number, url, key):
+    """
+    Add a package repository of the job to the system. It is checked
+    against its own key and no other.
+    """
+    url = url.rstrip('/')
+    if shutil.which('apt-get'):
+        key_path = '/etc/apt/keyrings/job-repository-%d.asc' % number
+        os.makedirs(os.path.dirname(key_path), exist_ok=True)
+        with open(key_path, 'w') as f:
+            f.write(key)
+        with open('/etc/os-release') as f:
+            code_name = dict(line.strip().split('=', 1) for line in f if '=' in line)['VERSION_CODENAME']
+        with open('/etc/apt/sources.list.d/job-repository-%d.list' % number, 'w') as f:
+            f.write('deb [signed-by=%s] %s %s main\n' % (key_path, url, code_name.strip('"')))
+        print('Added the apt repository %s (%s main).' % (url, code_name.strip('"')))
+    elif shutil.which('dnf'):
+        key_path = '/etc/pki/rpm-gpg/RPM-GPG-KEY-job-repository-%d' % number
+        with open(key_path, 'w') as f:
+            f.write(key)
+        # As the ROS repositories are set up: the index is signed, the
+        # packages are not, and the index names each package by its hash.
+        with open('/etc/yum.repos.d/job-repository-%d.repo' % number, 'w') as f:
+            f.write('[job-repository-%d]\nname=Job repository %d\nbaseurl=%s/$basearch/\n'
+                    'gpgkey=file://%s\nrepo_gpgcheck=1\ngpgcheck=0\nenabled=1\nmetadata_expire=0\n'
+                    % (number, number, url, key_path))
+        print('Added the RPM repository %s.' % url)
+    else:
+        raise Failure('unsupported_image', 'this image has neither apt-get nor dnf', EXIT_FAILED)
+
+
+def prepare_system(repositories, packages, env):
+    """
+    Add the job's repositories, apply pending updates, and install the
+    tool packages the job names.
+
+    The updates are so that the result does not depend on the image's
+    age. The tool packages are what the job itself runs, such as colcon:
+    they come from the job's repositories when the job starts and are no
+    part of the image, so that an image is the same wherever it is built
+    and does not keep a tool that has since been published again.
+    """
+    for number, repository in enumerate(repositories):
+        add_repository(number, repository['url'], repository['key'])
+    if shutil.which('apt-get'):
+        commands = [['apt-get', 'update'], ['apt-get', '-y', 'dist-upgrade']]
+        install = ['apt-get', 'install', '-y', '--no-install-recommends']
+    elif shutil.which('dnf'):
+        commands = [['dnf', '-y', 'upgrade']]
+        install = ['dnf', 'install', '-y']
+    else:
+        raise Failure('unsupported_image', 'this image has neither apt-get nor dnf', EXIT_FAILED)
+    for command in commands:
+        if retry(3, command, env=env) != 0:
+            raise Failure('update_failed', 'the system could not be brought up to date', EXIT_INFRASTRUCTURE)
+    if packages and retry(3, install + list(packages), env=env) != 0:
+        raise Failure('tools_unavailable', 'the tool packages could not be installed from the job\'s '
+                                           'repositories', EXIT_INFRASTRUCTURE)
+
+
 def run(command, cwd=None, env=None, shell_string=None, watch=None):
     """
     Run a command, passing its output through. Returns its exit code.
@@ -147,6 +232,9 @@ class Job:
         self.repos_file = os.path.join(IN_DIR, params.get('repos_file', 'workspace.repos'))
         self.rosdistro_url = params.get('rosdistro_url', DEFAULT_ROSDISTRO_URL).rstrip('/')
         self.rules = params.get('rosdep_rules', DEFAULT_RULES)
+        self.repositories = params.get('repositories', [])
+        self.tool_packages = params.get('tool_packages', [])
+        check_job_tools(self.repositories, self.tool_packages)
         self.resolution = params.get('resolution', 'conda' if WINDOWS else 'system')
         self.up_to = params.get('packages_up_to', [])
         self.skip_keys = params.get('skip_keys', [])
@@ -261,15 +349,7 @@ class Job:
         if self.resolution != 'system':
             print('Nothing to do: dependencies come from conda at pinned versions.')
             return
-        if shutil.which('apt-get'):
-            commands = [['apt-get', 'update'], ['apt-get', '-y', 'dist-upgrade']]
-        elif shutil.which('dnf'):
-            commands = [['dnf', '-y', 'upgrade']]
-        else:
-            raise Failure('unsupported_image', 'this image has neither apt-get nor dnf', EXIT_FAILED)
-        for command in commands:
-            if retry(3, command, env=self.env) != 0:
-                raise Failure('update_failed', 'the system could not be brought up to date', EXIT_INFRASTRUCTURE)
+        prepare_system(self.repositories, self.tool_packages, self.env)
 
     def install_dependencies(self):
         sources = self.env['ROSDEP_SOURCE_PATH']

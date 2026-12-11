@@ -20,9 +20,23 @@ file and anything it copies in.
 | `images/almalinux-10-tools` | AlmaLinux 10 | The tool packages that are RPMs, such as bloom-rpm-macros, built from a spec kept in the rosdistro |
 
 These hold the base operating system and the build tools: a compiler, CMake,
-git, Python, and colcon, vcstool and rosdep. On Windows they hold the Visual
-Studio build tools and pixi. The dependencies of what is being built are not
-in the image; a job installs them when it starts.
+git and Python. On Windows they hold the Visual Studio build tools and pixi.
+The dependencies of what is being built are not in the image; a job installs
+them when it starts.
+
+Nor are the tools a job runs that are tool packages: colcon, vcstool,
+catkin_pkg, rosdep and rosdoc2 on Ubuntu, and bloom-rpm-macros on RHEL. The
+build system builds and publishes those itself, and a job installs them from
+the repository it is given, when it starts: its `tool_packages` parameter
+names them. So an image needs no package repository but its distribution's,
+is the same wherever it is built, and does not keep a tool that has since
+been published again. The image holds what those tools need of the
+distribution, so that little is left to install. No image takes anything from
+a ROS package repository.
+
+The two tools images hold none of this and need none of it. The tools check
+and the tool archive job run on the Ubuntu one for that reason: they come
+before any tool is built.
 
 An image is a cache. No job's result may depend on which image it started
 from, so a job brings itself up to date when it starts.
@@ -108,9 +122,12 @@ rosdep knows which keys are ROS packages:
 "inputs": [{"name": "source.tar.gz", "url": "archive:4b44be6b..."}]
 ```
 
-The Ubuntu image has the ROS package repository for a few tools that are
-packaged only there. apt is told never to take a `ros-*` package from it,
-so a package build cannot pick up a ROS package that build.ros2.org built.
+`tool_packages` in a target's job parameters names the tool packages a build
+installs first, from the same repository:
+`"tool_packages": ["python3-colcon-common-extensions", "python3-rosdep", ...]`.
+The release check and the source archive job take the parameter too, with
+`repository_url` beside their job in the reconciler's settings to say where
+from.
 
 ## Releases
 

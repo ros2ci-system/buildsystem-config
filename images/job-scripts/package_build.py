@@ -73,6 +73,10 @@ Parameters:
     keys are ROS packages. A release entry in the rosdistro does not list
     its packages; they are known only from the source. Without this
     parameter rosdep reads the rosdistro's own distribution file.
+``tool_packages``
+    The packages of the tools the job itself runs, such as colcon, as a
+    list of names. They are installed from ``repositories`` when the job
+    starts; the image does not hold them.
 ``repositories``
     Package repositories to install dependencies from, beside the ones the
     image has: a list of objects with ``url``, the repository's root, and
@@ -113,7 +117,7 @@ import xml.etree.ElementTree as ElementTree
 from core_workspace import DEFAULT_ROSDISTRO_URL, DEFAULT_RULES
 from core_workspace import EXIT_FAILED, EXIT_INFRASTRUCTURE, EXIT_OK
 from core_workspace import Failure, IN_DIR, JOB_DIR, OUT_DIR
-from core_workspace import read_junit, retry, run, section
+from core_workspace import check_job_tools, prepare_system, read_junit, retry, run, section
 
 WORK = '/ws'
 SOURCE_DIR = os.path.join(WORK, 'source')
@@ -161,6 +165,7 @@ class Job:
         self.test = params.get('test', True)
         self.docs = params.get('docs', False) is True
         self.repositories = params.get('repositories', [])
+        self.tool_packages = params.get('tool_packages', [])
         self.distribution = params.get('distribution')
         build = params.get('build', {})
         mine = build.get(self.format, {}) if isinstance(build, dict) else None
@@ -201,16 +206,7 @@ class Job:
             if not re.match(r'^[A-Za-z0-9][A-Za-z0-9+._-]*$', key):
                 raise Failure('bad_parameters', '%r is not a rosdep key' % key, EXIT_FAILED)
 
-        if not isinstance(self.repositories, list):
-            raise Failure('bad_parameters', '"repositories" must be a list', EXIT_FAILED)
-        for repository in self.repositories:
-            url = repository.get('url') if isinstance(repository, dict) else None
-            key = repository.get('key') if isinstance(repository, dict) else None
-            if not isinstance(url, str) or not re.match(r'^https?://[A-Za-z0-9][A-Za-z0-9._:/-]*$', url):
-                raise Failure('bad_parameters', 'a repository needs a "url" that is a plain http(s) URL',
-                              EXIT_FAILED)
-            if not isinstance(key, str) or not key.startswith('-----BEGIN PGP PUBLIC KEY BLOCK-----'):
-                raise Failure('bad_parameters', 'a repository needs a "key": its armored public key', EXIT_FAILED)
+        check_job_tools(self.repositories, self.tool_packages)
 
         if self.distribution is not None:
             ok = isinstance(self.distribution, list) and all(
@@ -340,16 +336,10 @@ class Job:
 
     def update_system(self):
         """
-        Add the job's repositories and apply pending updates.
-
-        The updates are so that the result does not depend on the image's
-        age. Each repository is checked against its own key and no other.
+        Add the job's repositories, apply pending updates and install
+        the tool packages the job names.
         """
-        for number, repository in enumerate(self.repositories):
-            self.add_repository(number, repository['url'].rstrip('/'), repository['key'])
-        for command in self.update_commands:
-            if retry(3, command, env=self.env) != 0:
-                raise Failure('update_failed', 'the system could not be brought up to date', EXIT_INFRASTRUCTURE)
+        prepare_system(self.repositories, self.tool_packages, self.env)
 
     def write_distribution(self):
         """
@@ -584,7 +574,6 @@ class DebJob(Job):
     """Debian packages, with the packaging written by dyndeb."""
 
     format = 'deb'
-    update_commands = (['apt-get', 'update'], ['apt-get', '-y', 'dist-upgrade'])
     list_installed_command = ['dpkg-query', '-W', '-f', '${Package} ${Version} ${Architecture}\n']
     # What dpkg-buildpackage leaves beside the source tree.
     patterns = ('*.deb', '*.ddeb', '*.dsc', '*.orig.tar.*', '*.debian.tar.*', '*.buildinfo', '*.changes')
@@ -593,16 +582,6 @@ class DebJob(Job):
         super().__init__(params)
         if self.skip_keys:
             raise Failure('bad_parameters', '"skip_keys" is not supported for Debian packages yet', EXIT_FAILED)
-
-    def add_repository(self, number, url, key):
-        key_path = '/etc/apt/keyrings/job-repository-%d.asc' % number
-        os.makedirs(os.path.dirname(key_path), exist_ok=True)
-        with open(key_path, 'w') as f:
-            f.write(key)
-        code_name = output_of(['sh', '-c', '. /etc/os-release && echo "$VERSION_CODENAME"'])
-        with open('/etc/apt/sources.list.d/job-repository-%d.list' % number, 'w') as f:
-            f.write('deb [signed-by=%s] %s %s main\n' % (key_path, url, code_name))
-        print('Added the apt repository %s (%s main).' % (url, code_name))
 
     def tool_versions(self):
         return {
@@ -746,7 +725,6 @@ class RpmJob(Job):
     """
 
     format = 'rpm'
-    update_commands = (['dnf', '-y', 'upgrade'],)
     list_installed_command = ['rpm', '-qa', '--qf', '%{NAME} %{VERSION}-%{RELEASE} %{ARCH}\n']
     # The script behind bloom's macros, which answers what a package.xml
     # depends on.
@@ -756,18 +734,6 @@ class RpmJob(Job):
         super().__init__(params)
         self.topdir = os.path.join(WORK, 'rpmbuild')
         self.spec = os.path.join(self.topdir, 'SPECS', self.package_name + '.spec')
-
-    def add_repository(self, number, url, key):
-        key_path = '/etc/pki/rpm-gpg/RPM-GPG-KEY-job-repository-%d' % number
-        with open(key_path, 'w') as f:
-            f.write(key)
-        # As the ROS repositories are set up: the index is signed, the
-        # packages are not, and the index names each package by its hash.
-        with open('/etc/yum.repos.d/job-repository-%d.repo' % number, 'w') as f:
-            f.write('[job-repository-%d]\nname=Job repository %d\nbaseurl=%s/$basearch/\n'
-                    'gpgkey=file://%s\nrepo_gpgcheck=1\ngpgcheck=0\nenabled=1\nmetadata_expire=0\n'
-                    % (number, number, url, key_path))
-        print('Added the RPM repository %s.' % url)
 
     def tool_versions(self):
         return {

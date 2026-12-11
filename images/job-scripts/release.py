@@ -120,10 +120,15 @@ has one source, which is the project at the tag. Such a tool is built
 for the targets with RPM packages, and the others for those with Debian
 packages. A change to the spec needs a new ``Release``.
 
-The release check looks at each tool as it looks at a release: the tag
+**The tools check** (``"job": "tools_check"``) looks at each tool as the
+release check looks at a release: the tag
 names a commit, and at the tag the project has a ``setup.py`` and a
 ``stdeb.cfg`` from which its packages and their versions can be told, or
-the rosdistro has the spec. It reports them under ``tools``. **The tool archive job**
+the rosdistro has the spec. It reports them under ``tools``. It is a job of
+its own because the release check runs with tools that are tool packages
+themselves: the tools check needs none of them, so it can run, and the
+tools can be built, before there is anything for the release check to
+run with. **The tool archive job**
 (``"job": "tool_archive"``) makes the tarball of one tool, as the source
 archive job does for a release.
 
@@ -141,7 +146,7 @@ because their source is not public, under ``binaries``::
 file at an address, with the SHA-256 it must have; its name, version
 and architecture are those in its file name, as Debian writes one. The
 files are fetched once, checked against their hashes, and published
-unchanged. The release check fetches nothing: it sees that each entry
+unchanged. The tools check fetches nothing: it sees that each entry
 is written properly and reports the entries under ``binaries``.
 
 Parameters of the release check:
@@ -158,6 +163,18 @@ Parameters of the release check:
     ``repository``, ``version``, ``url``, ``tag``, ``commit``, ``packages``
     and ``skipped``. A package among ``packages`` has ``build`` if its
     build is not the usual one.
+``repositories``, ``tool_packages``
+    Where the tools this job runs with come from, and which packages
+    they are: catkin_pkg and rosdep. As for a package build. The source
+    archive job takes them too.
+``targets``
+    The targets to resolve keys for: a list of objects with ``os``,
+    ``version``, ``required`` and ``skip_keys``, the keys that builds for
+    the target are told to leave out. Default: every platform the
+    distribution file names, all required.
+
+Parameters of the tools check: ``rosdistro_url``, and
+
 ``tools_file``
     The file of tool packages, as a path under ``rosdistro_url``. Default
     ``tools.yaml``. A rosdistro without the file has no tool packages.
@@ -166,11 +183,6 @@ Parameters of the release check:
     ``name``, ``version``, ``url``, ``tag``, ``commit``, ``packages``,
     ``debian_version`` and ``upstream_version_suffix``, and ``spec`` for
     one with a spec.
-``targets``
-    The targets to resolve keys for: a list of objects with ``os``,
-    ``version``, ``required`` and ``skip_keys``, the keys that builds for
-    the target are told to leave out. Default: every platform the
-    distribution file names, all required.
 
 Parameters of the source archive job: ``rosdistro``, ``rosdistro_url``,
 and ``repository``, ``url``, ``version``, ``tag``, ``commit``,
@@ -194,6 +206,7 @@ import urllib.request
 from core_workspace import DEFAULT_ROSDISTRO_URL, DEFAULT_RULES
 from core_workspace import EXIT_FAILED, EXIT_INFRASTRUCTURE, EXIT_OK
 from core_workspace import Failure, JOB_DIR, OUT_DIR
+from core_workspace import check_job_tools, prepare_system
 from core_workspace import retry, run, section
 from package_build import ROSDEP_CACHE_DIR, ROSDEP_SOURCES_DIR, write_local_rosdistro
 
@@ -1132,26 +1145,54 @@ def release_check(params):
     for record in releases:
         record.pop('listed', None)
 
-    section('Look at each tool')
-    tools, moved_tools, binaries = check_tools(
-        params, rosdistro_url,
-        lambda name, message: (problems.append({'repository': None, 'tool': name, 'package': None,
-                                                'message': message}),
-                               print('PROBLEM tool %s: %s' % (name, message), flush=True)))
     return {
         'job': 'release_check',
         'rosdistro': rosdistro,
         'rosdistro_url': rosdistro_url,
         'targets': targets,
         'releases': releases,
-        'tools': tools,
-        'binaries': binaries,
         'problems': problems,
         'moved_tags': moved,
-        'moved_tool_tags': moved_tools,
         'warnings': warnings,
         'unsupported': unsupported,
     }, ('release_check_failed', '%d problems' % len(problems)) if problems else None
+
+
+def tools_check(params):
+    """
+    The tools check: what the release check is for releases, for the
+    tools file of a rosdistro. It needs none of the tools, so it can run
+    before any of them is built: on an image without them.
+    """
+    rosdistro_url = params.get('rosdistro_url', DEFAULT_ROSDISTRO_URL).rstrip('/')
+    problems = []
+    section('Look at each tool')
+    tools, moved, binaries = check_tools(
+        params, rosdistro_url,
+        lambda name, message: (problems.append({'repository': None, 'tool': name, 'package': None,
+                                                'message': message}),
+                               print('PROBLEM tool %s: %s' % (name, message), flush=True)))
+    return {
+        'job': 'tools_check',
+        'rosdistro_url': rosdistro_url,
+        'tools': tools,
+        'binaries': binaries,
+        'problems': problems,
+        'moved_tool_tags': moved,
+    }, ('tools_check_failed', '%d problems' % len(problems)) if problems else None
+
+
+def install_tools(params):
+    """
+    The release check and the source archive job read package manifests
+    and resolve rosdep keys, with tools that are tool packages
+    themselves. They are installed from the job's repositories first.
+    """
+    repositories, packages = params.get('repositories', []), params.get('tool_packages', [])
+    check_job_tools(repositories, packages)
+    if repositories or packages:
+        section('Add repositories and install the tools')
+        prepare_system(repositories, packages, dict(os.environ, DEBIAN_FRONTEND='noninteractive'))
 
 
 def source_archive(params):
@@ -1215,9 +1256,12 @@ def main():
     try:
         with open(os.path.join(JOB_DIR, 'params.json')) as f:
             params = json.load(f)
-        jobs = {'release_check': release_check, 'source_archive': source_archive, 'tool_archive': tool_archive}
+        jobs = {'release_check': release_check, 'source_archive': source_archive,
+                'tools_check': tools_check, 'tool_archive': tool_archive}
         if params.get('job') not in jobs:
             raise Failure('bad_parameters', '"job" must be one of %s' % ', '.join(sorted(jobs)), EXIT_FAILED)
+        if params['job'] in ('release_check', 'source_archive'):
+            install_tools(params)
         results, failed = jobs[params['job']](params)
         if failed:
             status, message, code = failed[0], failed[1], EXIT_FAILED

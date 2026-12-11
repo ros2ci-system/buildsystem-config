@@ -55,13 +55,9 @@ RUN dnf install -y \
         python3-vcstool \
     && dnf clean all
 
-# rosdep is the test project's copy, at a fixed commit, so that a rebuild
-# of this image does not silently change it. It goes in an environment of
-# its own, without its dependencies: those are the packages above. The
-# environment sees the system's packages, because what is built needs them.
-RUN python3 -m venv --system-site-packages /opt/ci \
-    && /opt/ci/bin/pip install --no-cache-dir --no-deps \
-        https://github.com/ros2ci-test-ros-world/rosdep/archive/d4f7250da5c27b7a947548ea9fef7534d3bcef73.zip
+# An environment for what is installed with pip. It sees the system's
+# packages, because what is built needs them.
+RUN python3 -m venv --system-site-packages /opt/ci
 ENV PATH=/opt/ci/bin:$PATH
 
 # What a package build needs: rpmbuild, createrepo_c to describe the
@@ -72,28 +68,17 @@ ENV PATH=/opt/ci/bin:$PATH
 # - bloom itself, which writes a package's spec file from its package.xml.
 #   Installed without dependencies; they are the packages beside it.
 # - the bloom-rpm-macros package, whose macros resolve a package's
-#   dependencies through rosdep while rpmbuild runs. It is published only
-#   in the ROS repository, so that repository is added for this one
-#   package and nothing else. It brings the distribution's own rosdep with
-#   it, which the macros use.
-RUN curl -fsSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key \
-        -o /etc/pki/rpm-gpg/RPM-GPG-KEY-ros \
-    && printf '%s\n' \
-        '[ros2-testing]' \
-        'name=ROS 2 testing' \
-        'baseurl=http://repo.ros2.org/rhel/testing/$releasever/$basearch/' \
-        'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-ros' \
-        'repo_gpgcheck=1' \
-        'gpgcheck=0' \
-        'enabled=1' \
-        'includepkgs=bloom-rpm-macros' \
-        > /etc/yum.repos.d/ros2-testing.repo \
-    && dnf install -y \
-        bloom-rpm-macros-0.14.4 \
+#   dependencies through rosdep while rpmbuild runs. It is a tool
+#   package, which the build system builds and publishes itself: a job
+#   installs it from the repository it names when it starts, so it is
+#   not in this image. What it needs of the distribution is: rosdep,
+#   which is the distribution's own here.
+RUN dnf install -y \
         createrepo_c \
         python3-dateutil \
         python3-empy \
         python3-packaging \
+        python3-rosdep \
         rpm-build \
     && dnf clean all
 RUN /opt/ci/bin/pip install --no-cache-dir --no-deps bloom==0.14.4

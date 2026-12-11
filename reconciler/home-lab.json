@@ -21,9 +21,15 @@
         "/opt/ci/bin/python",
         "/opt/job-scripts/release.py"
       ],
-      "parameters": {},
+      "parameters": {
+        "tool_packages": [
+          "python3-catkin-pkg-modules",
+          "python3-rosdep"
+        ]
+      },
       "timeout_seconds": 1800
-    }
+    },
+    "repository_url": "http://coordinator:8445/rolling-resolute/building"
   },
   "archive": {
     "pool": "release",
@@ -40,11 +46,36 @@
         "/opt/ci/bin/python",
         "/opt/job-scripts/release.py"
       ],
-      "parameters": {},
+      "parameters": {
+        "tool_packages": [
+          "python3-catkin-pkg-modules",
+          "python3-rosdep"
+        ]
+      },
       "timeout_seconds": 1800
-    }
+    },
+    "repository_url": "http://coordinator:8445/rolling-resolute/building"
   },
   "tools": {
+    "check": {
+      "pool": "release",
+      "os": "linux",
+      "arch": "amd64",
+      "job": {
+        "image": {
+          "build": {
+            "context": "stored:images.tar",
+            "build_file": "ubuntu-22.04-tools/Dockerfile"
+          }
+        },
+        "command": [
+          "python3",
+          "/opt/job-scripts/release.py"
+        ],
+        "parameters": {},
+        "timeout_seconds": 1800
+      }
+    },
     "deb": {
       "pool": "release",
       "os": "linux",
@@ -112,7 +143,18 @@
           "/opt/ci/bin/python",
           "/opt/job-scripts/package_build.py"
         ],
-        "parameters": {},
+        "parameters": {
+          "tool_packages": [
+            "python3-catkin-pkg-modules",
+            "python3-colcon-common-extensions",
+            "python3-colcon-ros-domain-id-coordinator",
+            "python3-rosdep",
+            "python3-rosdistro-modules",
+            "python3-rospkg-modules",
+            "python3-rosdoc2",
+            "python3-vcstool"
+          ]
+        },
         "timeout_seconds": 3600
       },
       "docs": true
@@ -153,7 +195,11 @@
           "/opt/ci/bin/python",
           "/opt/job-scripts/package_build.py"
         ],
-        "parameters": {},
+        "parameters": {
+          "tool_packages": [
+            "bloom-rpm-macros"
+          ]
+        },
         "timeout_seconds": 3600
       }
     }

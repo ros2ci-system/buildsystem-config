@@ -21,7 +21,6 @@ RUN apt-get update \
         cmake \
         curl \
         git \
-        gnupg \
         locales \
         patch \
         python3 \
@@ -31,61 +30,63 @@ RUN apt-get update \
         tzdata \
     && rm -rf /var/lib/apt/lists/*
 
-# The ROS package repository, as the image of ci.ros2.org has it. A few
-# dependencies of the core are packaged only there, such as
-# python3-rosdistro-modules. The key is in a file that only this
-# repository is checked against.
-RUN curl -fsSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key \
-        | gpg --dearmor -o /usr/share/keyrings/ros-archive-keyring.gpg \
-    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://repo.ros2.org/ubuntu/testing/ resolute main" \
-        > /etc/apt/sources.list.d/ros2-testing.list
-
-# That repository also holds the ROS packages themselves, as build.ros2.org
-# built them. A package build must never install those: the ROS packages
-# it depends on come from the repository its job names. This keeps apt
-# from choosing a ros-* package from there, whatever its version.
-RUN printf '%s\n' \
-        'Package: ros-*' \
-        'Pin: origin repo.ros2.org' \
-        'Pin-Priority: -1' \
-        > /etc/apt/preferences.d/no-ros-packages-from-ros2-testing
-
 # Tools and tests assume a UTF-8 locale.
 RUN locale-gen en_US.UTF-8
 ENV LANG=en_US.UTF-8
 
-# The build tools are the distribution's packages, so that a build and its
-# tests see the same Python packages a user of the distribution has. In
-# particular nothing here may bring a pytest of its own.
+# The tools a job runs, such as colcon, vcstool, catkin_pkg, rosdep and
+# rosdoc2, are not in this image. They are tool packages, which the build
+# system builds and publishes itself: a job installs them from the
+# repository it names when it starts. So this image is the same wherever
+# it is built, needs no package repository but the distribution's, and
+# does not keep a tool that has since been published again.
+#
+# What is here is what those tools need of the distribution, so that a
+# job has little left to install, and the distribution's own packages a
+# build uses. Nothing here may bring a pytest of its own.
 #
 # pytest-repeat and pytest-rerunfailures are what colcon uses to run a
 # failed pytest again under --retest-until-pass. Without them a Python
 # test that fails once is not retried. ci.ros2.org installs both.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        python3-catkin-pkg-modules \
-        python3-colcon-common-extensions \
-        python3-colcon-ros-domain-id-coordinator \
+        doxygen \
+        graphviz \
+        lsb-release \
+        python3-argcomplete \
+        python3-breathe \
+        python3-dateutil \
+        python3-distlib \
+        python3-distro \
+        python3-docutils \
+        python3-empy \
+        python3-exhale \
+        python3-jinja2 \
+        python3-myst-parser \
+        python3-notify2 \
+        python3-packaging \
+        python3-pkg-resources \
+        python3-pyparsing \
+        python3-pytest \
         python3-pytest-repeat \
         python3-pytest-rerunfailures \
-        python3-rosdistro-modules \
-        python3-rospkg-modules \
-        python3-vcstool \
+        python3-setuptools \
+        python3-sphinx \
+        python3-sphinx-rtd-theme \
         python3-yaml \
+        sudo \
     && rm -rf /var/lib/apt/lists/*
 
-# rosdep is the test project's copy, at a fixed commit, so that a rebuild
-# of this image does not silently change it. It goes in an environment of
-# its own, without its dependencies: those are the packages above. The
-# environment sees the system's packages, because what is built needs them.
-RUN python3 -m venv --system-site-packages /opt/ci \
-    && /opt/ci/bin/pip install --no-cache-dir --no-deps \
-        https://github.com/ros2ci-test-ros-world/rosdep/archive/d4f7250da5c27b7a947548ea9fef7534d3bcef73.zip
+# An environment for what a job installs with pip. It sees the system's
+# packages, because the tools a job installs are among them and what is
+# built needs them.
+RUN python3 -m venv --system-site-packages /opt/ci
 ENV PATH=/opt/ci/bin:$PATH
 
 # What a package build needs: the Debian packaging tools, and dyndeb, which
 # writes a ROS package's debian directory from its package.xml. dyndeb is
-# installed the way rosdep is, at a fixed commit and without dependencies.
+# the test project's own, at a fixed commit and without its dependencies:
+# those are tool packages.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         debhelper \
@@ -94,12 +95,6 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 RUN /opt/ci/bin/pip install --no-cache-dir --no-deps \
         https://github.com/ros2ci-test-ros-world/dyndeb/archive/17d19d8cebd4e8a893439c3151bf23322335d767.zip
-
-# rosdoc2, for the target that also builds the documentation. It is
-# packaged in the ROS repository above, with doxygen and Sphinx.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3-rosdoc2 \
-    && rm -rf /var/lib/apt/lists/*
 
 # The job scripts: what runs in the container for each kind of job. Last,
 # because they change most often and everything above stays cached.
