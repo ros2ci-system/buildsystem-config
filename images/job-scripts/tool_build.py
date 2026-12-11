@@ -35,10 +35,17 @@ Parameters (``params.json``):
 ``source``
     The name of the input that holds the source. Default
     ``source.tar.gz``.
+``version``
+    The version the project must have. Optional.
 ``debian_version``
     The Debian version to give every package, in place of the one in
     ``stdeb.cfg``. Optional; for a package that has to be made again
     from the same source.
+``packages``
+    The packages the build must leave, as the release check told them
+    from the source: a list of objects with ``name`` and ``version``.
+    Optional. A build that leaves other packages, or other versions,
+    fails.
 
 Results: ``packages/`` with the binary and source packages,
 ``repo-metadata.json`` describing them for a repository, and
@@ -89,6 +96,16 @@ class ToolJob:
         if self.debian_version is not None and not (
                 isinstance(self.debian_version, str) and DEBIAN_VERSION.match(self.debian_version)):
             raise Failure('bad_parameters', '"debian_version" must be a Debian version', EXIT_FAILED)
+        self.wanted_version = params.get('version')
+        if self.wanted_version is not None and not (
+                isinstance(self.wanted_version, str) and VERSION.match(self.wanted_version)):
+            raise Failure('bad_parameters', '"version" must be a version', EXIT_FAILED)
+        self.expected = params.get('packages')
+        if self.expected is not None and not (isinstance(self.expected, list) and all(
+                isinstance(package, dict) and isinstance(package.get('name'), str)
+                and isinstance(package.get('version'), str) for package in self.expected)):
+            raise Failure('bad_parameters', '"packages" must list packages, each with its name and version',
+                          EXIT_FAILED)
         self.env = dict(os.environ, DEBIAN_FRONTEND='noninteractive', PYTHONUNBUFFERED='1',
                         DEB_BUILD_OPTIONS='nocheck')
         self.stages, self.artifacts, self.built, self.warnings = [], [], [], []
@@ -178,6 +195,9 @@ class ToolJob:
             if self.version and version != self.version:
                 raise Failure('bad_source', 'the sections of stdeb.cfg build different versions', EXIT_FAILED)
             self.version = version
+            if self.wanted_version is not None and version != self.wanted_version:
+                raise Failure('bad_source', 'the project has version %s, and %s was asked for' % (
+                    version, self.wanted_version), EXIT_FAILED)
             debian_version = self.debian_version or get('Debian-Version', '1')
             if not DEBIAN_VERSION.match(debian_version):
                 raise Failure('bad_source', 'Debian-Version %r cannot be used' % debian_version, EXIT_FAILED)
@@ -236,6 +256,13 @@ class ToolJob:
                                        'sha256': sha256_of(path)})
             self.built.append({'package': fields['Package'], 'version': fields['Version'],
                                'section': build['section']})
+        if self.expected is not None:
+            built = sorted((package['package'], package['version']) for package in self.built)
+            expected = sorted((package['name'], package['version']) for package in self.expected)
+            if built != expected:
+                raise Failure('build_failed', 'the build left %s, and %s was expected' % (
+                    ', '.join('%s %s' % pair for pair in built),
+                    ', '.join('%s %s' % pair for pair in expected)), EXIT_FAILED)
 
     def expected_upstream(self, build):
         """The project's version as the package carries it."""

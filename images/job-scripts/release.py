@@ -77,6 +77,34 @@ enough where the package runs, each with the member that is preferred::
 The package is still built with every member. This is all there is: a
 release cannot carry a patch.
 
+**Tool packages.** Beside the ROS releases a rosdistro may have a file
+of tool packages, ``tools.yaml`` at its top: the Python packages the
+builds and the built packages need that are not ROS packages and belong
+to no ROS distribution, such as catkin_pkg and the parts of colcon::
+
+    tools:
+      catkin_pkg:
+        url: https://github.com/ros-infrastructure/catkin_pkg.git
+        version: 1.1.1
+        tags:
+          release: '{version}'
+
+``url``, ``version`` and ``tags.release`` are as for a ROS release. The
+project says how it is packaged in the ``stdeb.cfg`` beside its
+``setup.py``, as the real packages' release tool reads it: each section
+is one package, ``python3-`` and the section's name, with the version
+``<version>-<Debian-Version>``. ``debian_version`` in the entry stands in
+place of the file's ``Debian-Version``, for a package that has to be made
+again from the same source. A tool package is built once, for every
+target, and carries nothing of a target in its version.
+
+The release check looks at each tool as it looks at a release: the tag
+names a commit, and at the tag the project has a ``setup.py`` and a
+``stdeb.cfg`` from which its packages and their versions can be told. It
+reports them under ``tools``. **The tool archive job**
+(``"job": "tool_archive"``) makes the tarball of one tool, as the source
+archive job does for a release.
+
 Parameters of the release check:
 
 ``rosdistro``
@@ -91,6 +119,13 @@ Parameters of the release check:
     ``repository``, ``version``, ``url``, ``tag``, ``commit``, ``packages``
     and ``skipped``. A package among ``packages`` has ``build`` if its
     build is not the usual one.
+``tools_file``
+    The file of tool packages, as a path under ``rosdistro_url``. Default
+    ``tools.yaml``. A rosdistro without the file has no tool packages.
+``archived_tools``
+    The tools the source archive already holds: a list of objects with
+    ``name``, ``version``, ``url``, ``tag``, ``commit``, ``packages`` and
+    ``debian_version``.
 ``targets``
     The targets to resolve keys for: a list of objects with ``os``,
     ``version``, ``required`` and ``skip_keys``, the keys that builds for
@@ -100,8 +135,13 @@ Parameters of the release check:
 Parameters of the source archive job: ``rosdistro``, ``rosdistro_url``,
 and ``repository``, ``url``, ``version``, ``tag``, ``commit``,
 ``skip`` and ``build`` as the release check reported them.
+
+Parameters of the tool archive job: ``name``, ``url``, ``version``,
+``tag``, ``commit`` and ``debian_version`` as the release check reported
+them.
 """
 
+import configparser
 import hashlib
 import json
 import os
@@ -146,6 +186,14 @@ SWITCHES_OF = {'deb': (), 'rpm': ('allow_absolute_rpath',)}
 # The setting that is not a list of words: groups, each with a member.
 ONE_OF = 'run_with_one_of'
 COMMIT = re.compile(r'^[0-9a-f]{40}([0-9a-f]{24})?$')
+
+# The part of a Debian version after the dash, as a tool's entry or its
+# stdeb.cfg gives it, and a part put before or after the project's own.
+DEBIAN_VERSION = re.compile(r'^[0-9A-Za-z.+~]{1,32}$')
+VERSION_PART = re.compile(r'^[0-9A-Za-z.+~]{0,32}$')
+# A Debian package name, as a dependency names one.
+DEBIAN_NAME = re.compile(r'^[a-z0-9][a-z0-9+.-]+$')
+DEFAULT_TOOLS_FILE = 'tools.yaml'
 
 GIT_ENV = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1')
 
@@ -479,6 +527,242 @@ def test_only_keys(parsed):
     return sorted(keys - set(dependency_keys(parsed)))
 
 
+def fetch_optional(url):
+    """A small text file from the rosdistro, or None if it has no such file."""
+    for attempt in (1, 2, 3):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                return response.read().decode()
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            raise Failure('bad_rosdistro', '%s: %s' % (url, e), EXIT_FAILED)
+        except OSError as e:
+            if attempt == 3:
+                raise Failure('rosdistro_unreachable', '%s: %s' % (url, e), EXIT_INFRASTRUCTURE)
+
+
+def load_tools(rosdistro_url, tools_file):
+    """The tool entries of a rosdistro, by name; none if it has no file of them."""
+    import yaml
+
+    if not isinstance(tools_file, str) or not re.match(r'^[A-Za-z0-9][A-Za-z0-9._/-]*$', tools_file) \
+            or '..' in tools_file:
+        raise Failure('bad_parameters', '"tools_file" must be a path under the rosdistro', EXIT_FAILED)
+    text = fetch_optional(rosdistro_url + '/' + tools_file)
+    if text is None:
+        return None
+    try:
+        loaded = yaml.safe_load(text)
+        tools = loaded.get('tools', {}) if isinstance(loaded, dict) else None
+        if not isinstance(tools, dict) or set(loaded) - {'tools'}:
+            raise ValueError('it must hold "tools", by name, and nothing else')
+    except (yaml.YAMLError, ValueError) as e:
+        raise Failure('bad_rosdistro', '%s cannot be read: %s' % (tools_file, e), EXIT_FAILED)
+    return tools
+
+
+def read_tool(name, entry):
+    """One entry of the tools file: (tool, problem)."""
+    if not NAME.match(str(name)):
+        return None, 'the name is not usable'
+    if not isinstance(entry, dict) or set(entry) - {'url', 'version', 'tags', 'debian_version'}:
+        return None, 'a tool has "url", "version", "tags" and "debian_version", and nothing else'
+    url, version = entry.get('url'), str(entry.get('version', ''))
+    if not isinstance(url, str) or not URL.match(url):
+        return None, 'the tool needs a "url": the https address of the source repository'
+    if not VERSION.match(version):
+        return None, 'the tool needs a "version" such as 1.2.3, not %r' % version
+    tags = entry.get('tags') or {}
+    template = tags.get('release', '{version}') if isinstance(tags, dict) else None
+    if not isinstance(template, str) or '{version}' not in template:
+        return None, '"tags: release:" must be a tag name with {version} in it'
+    tag = template.replace('{version}', version)
+    if not TAG.match(tag) or '..' in tag:
+        return None, 'the tag %r is not usable' % tag
+    debian_version = entry.get('debian_version')
+    if debian_version is not None:
+        debian_version = str(debian_version)
+        if not DEBIAN_VERSION.match(debian_version):
+            return None, '"debian_version" must be the part of a Debian version after the dash'
+    return {'name': str(name), 'url': url, 'version': version, 'tag': tag,
+            'debian_version': debian_version}, None
+
+
+def tool_packages(directory, tool):
+    """
+    The packages a tool's source makes, told from its stdeb.cfg without
+    running anything of it: (packages, problems). Each package has its
+    name, its whole version, the section it is from, and the packages it
+    says it needs, where it runs or to be built.
+    """
+    for needed in ('setup.py', 'stdeb.cfg'):
+        if not os.path.isfile(os.path.join(directory, needed)):
+            return [], ['the source has no %s at its top' % needed]
+    if os.path.exists(os.path.join(directory, 'debian')):
+        return [], ['the source has a debian directory of its own']
+    config = configparser.RawConfigParser()
+    try:
+        with open(os.path.join(directory, 'stdeb.cfg'), errors='replace') as f:
+            config.read_file(f)
+    except (configparser.Error, OSError) as e:
+        return [], ['stdeb.cfg cannot be read: %s' % ' '.join(str(e).split())]
+    packages, problems = [], []
+    for section_name in config.sections() or [configparser.DEFAULTSECT]:
+        def get(option, default=''):
+            return config.get(section_name, option, fallback=default).strip()
+
+        if config.has_option(section_name, 'No-Python3'):
+            continue
+        # A file without sections describes the one project, by its name.
+        project = tool['name'] if section_name == configparser.DEFAULTSECT else section_name
+        name = 'python3-' + project.lower().replace('_', '-')
+        if not DEBIAN_NAME.match(name):
+            problems.append('the section %s of stdeb.cfg does not name a package' % section_name)
+            continue
+        debian_version = tool['debian_version'] or get('Debian-Version', '1')
+        prefix, suffix = get('Upstream-Version-Prefix'), get('Upstream-Version-Suffix')
+        forced = get('Forced-Upstream-Version')
+        if not DEBIAN_VERSION.match(debian_version) or not VERSION_PART.match(prefix) \
+                or not VERSION_PART.match(suffix) or (forced and not VERSION.match(forced)):
+            problems.append('the section %s of stdeb.cfg gives a version that cannot be used' % section_name)
+            continue
+        depends = set()
+        for option in ('Depends3', 'Build-Depends'):
+            for alternatives in get(option).replace('\n', ' ').split(','):
+                for one in alternatives.split('|'):
+                    words = one.split()
+                    if words and DEBIAN_NAME.match(words[0].split(':')[0]):
+                        depends.add(words[0].split(':')[0])
+        packages.append({'name': name, 'section': section_name,
+                         'version': '%s-%s' % (forced or prefix + tool['version'] + suffix, debian_version),
+                         'depends': sorted(depends - {name})})
+    names = [package['name'] for package in packages]
+    for duplicate in sorted({name for name in names if names.count(name) > 1}):
+        problems.append('stdeb.cfg makes the package %s more than once' % duplicate)
+    if not packages and not problems:
+        problems.append('stdeb.cfg leaves nothing to build for Python 3')
+    return packages, problems
+
+
+def check_tools(params, rosdistro_url, problem):
+    """
+    Looks at each tool of the rosdistro: (tools, moved tags). ``problem``
+    takes what is wrong, as (name, message).
+    """
+    entries = load_tools(rosdistro_url, params.get('tools_file', DEFAULT_TOOLS_FILE))
+    if entries is None:
+        print('The rosdistro has no file of tool packages.')
+        return [], []
+    archived = {(known['name'], known['version']): known for known in params.get('archived_tools', [])}
+    tools, moved, made_by = [], [], {}
+    for name, entry in sorted(entries.items(), key=lambda item: str(item[0])):
+        tool, message = read_tool(name, entry)
+        if message:
+            problem(str(name), message)
+            continue
+        commit, message = tag_commit(tool['url'], tool['tag'])
+        record = dict(tool, commit=commit, packages=[], state='failed')
+        tools.append(record)
+        known = archived.get((name, tool['version']))
+        if known and known.get('debian_version') == tool['debian_version']:
+            record.update(state='archived', commit=known['commit'], packages=known['packages'])
+            for what, was, now in (('url', known.get('url'), tool['url']), ('tag', known.get('tag'), tool['tag'])):
+                if was is not None and was != now:
+                    problem(name, 'version %s is already archived with another %s; a change to a tool needs '
+                                  'a new version' % (tool['version'], what))
+            if commit != known['commit']:
+                record['state'] = 'moved'
+                moved.append({'tool': name, 'version': tool['version'], 'tag': tool['tag'],
+                              'archived_commit': known['commit'], 'commit_now': commit})
+                print('MOVED %s: tag %s was archived as %s and now %s' % (
+                    name, tool['tag'], known['commit'], 'names ' + commit if commit else 'is gone'), flush=True)
+            else:
+                print('%s %s: archived, tag unchanged.' % (name, tool['version']))
+        else:
+            if known and commit != known['commit']:
+                message = message or ('its Debian version changed, so it has to be read again, but tag %s no '
+                                      'longer names the archived commit %s' % (tool['tag'], known['commit']))
+            directory = os.path.join(WORK, 'check-tool', name)
+            message = message or fetch_tag(tool['url'], tool['tag'], commit, directory)
+            if message:
+                problem(name, message)
+                continue
+            record['packages'], wrong = tool_packages(directory, tool)
+            for message in wrong:
+                problem(name, message)
+            if not wrong:
+                record['state'] = 'new'
+            print('%s %s: tag %s is commit %s, %s%s.' % (
+                name, tool['version'], tool['tag'], commit,
+                ', '.join('%s %s' % (p['name'], p['version']) for p in record['packages']) or 'no packages',
+                '' if record['state'] == 'new' else ', with problems'))
+        # A package is made by one tool.
+        for package in record['packages']:
+            other = made_by.setdefault(package['name'], name)
+            if other != name:
+                problem(name, 'the tool %s makes a package named %s too' % (other, package['name']))
+                if record['state'] == 'new':
+                    record['state'] = 'failed'
+    return tools, moved
+
+
+def tool_archive(params):
+    tool, message = read_tool(params.get('name'), {
+        'url': params.get('url'), 'version': params.get('version'), 'tags': {'release': '{version}'},
+        **({'debian_version': params['debian_version']} if params.get('debian_version') is not None else {})})
+    tag, commit = params.get('tag', ''), params.get('commit', '')
+    if message or not tool or not TAG.match(tag) or '..' in tag or not COMMIT.match(commit):
+        raise Failure('bad_parameters', message or 'the tool is not described properly', EXIT_FAILED)
+    name, version = tool['name'], tool['version']
+
+    section('Fetch %s at tag %s' % (name, tag))
+    directory = os.path.join(WORK, 'archive-tool', name)
+    message = fetch_tag(tool['url'], tag, commit, directory)
+    if message:
+        raise Failure('fetch_failed', message, EXIT_FAILED)
+
+    section('Read the packaging')
+    packages, wrong = tool_packages(directory, tool)
+    if wrong:
+        raise Failure('bad_source', '; '.join(wrong), EXIT_FAILED)
+    for package in packages:
+        print('%s %s, from the section %s' % (package['name'], package['version'], package['section']))
+
+    section('Make the tarball')
+    tarball = os.path.join(OUT_DIR, 'source.tar.gz')
+    size, sha256 = make_tarball(directory, commit, '%s-%s/' % (name, version), tarball)
+    record = {'kind': 'tool', 'name': name, 'url': tool['url'], 'version': version, 'tag': tag,
+              'commit': commit, 'debian_version': tool['debian_version'], 'sha256': sha256, 'size': size,
+              'packages': packages, 'rosdistro_url': params.get('rosdistro_url', '')}
+    with open(os.path.join(OUT_DIR, 'record.json'), 'w') as f:
+        json.dump(record, f, indent=1)
+        f.write('\n')
+    print('%s: %d bytes, sha256 %s' % (os.path.basename(tarball), size, sha256))
+    return dict(record, job='tool_archive'), None
+
+
+def make_tarball(directory, commit, prefix, tarball):
+    """
+    The tarball of a commit: (size, sha256).
+
+    git writes the same archive for the same commit: files in order,
+    dated by the commit. gzip is told to leave its own date out.
+    """
+    plain = os.path.join(WORK, 'source.tar')
+    code = run(['git', 'archive', '--format=tar', '--prefix=' + prefix, '-o', plain, commit],
+               cwd=directory, env=GIT_ENV)
+    if code == 0:
+        code = run(None, env=GIT_ENV, shell_string='gzip -n -c "%s" > "%s"' % (plain, tarball))
+    if code != 0:
+        raise Failure('archive_failed', 'the tarball could not be made', EXIT_FAILED)
+    digest = hashlib.sha256()
+    with open(tarball, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            digest.update(block)
+    return os.path.getsize(tarball), digest.hexdigest()
+
+
 def release_check(params):
     rosdistro = params.get('rosdistro', 'rolling')
     rosdistro_url = params.get('rosdistro_url', DEFAULT_ROSDISTRO_URL).rstrip('/')
@@ -672,14 +956,23 @@ def release_check(params):
 
     for record in releases:
         record.pop('listed', None)
+
+    section('Look at each tool')
+    tools, moved_tools = check_tools(
+        params, rosdistro_url,
+        lambda name, message: (problems.append({'repository': None, 'tool': name, 'package': None,
+                                                'message': message}),
+                               print('PROBLEM tool %s: %s' % (name, message), flush=True)))
     return {
         'job': 'release_check',
         'rosdistro': rosdistro,
         'rosdistro_url': rosdistro_url,
         'targets': targets,
         'releases': releases,
+        'tools': tools,
         'problems': problems,
         'moved_tags': moved,
+        'moved_tool_tags': moved_tools,
         'warnings': warnings,
         'unsupported': unsupported,
     }, ('release_check_failed', '%d problems' % len(problems)) if problems else None
@@ -718,20 +1011,8 @@ def source_archive(params):
         print('%s %s (%s) in %s' % (package['name'], package['version'], package['build_type'], package['path']))
 
     section('Make the tarball')
-    # git writes the same archive for the same commit: files in order,
-    # dated by the commit. gzip is told to leave its own date out.
     tarball = os.path.join(OUT_DIR, 'source.tar.gz')
-    plain = os.path.join(WORK, 'source.tar')
-    code = run(['git', 'archive', '--format=tar', '--prefix=%s-%s/' % (name, version), '-o', plain, commit],
-               cwd=directory, env=GIT_ENV)
-    if code == 0:
-        code = run(None, env=GIT_ENV, shell_string='gzip -n -c "%s" > "%s"' % (plain, tarball))
-    if code != 0:
-        raise Failure('archive_failed', 'the tarball could not be made', EXIT_FAILED)
-    digest = hashlib.sha256()
-    with open(tarball, 'rb') as f:
-        for block in iter(lambda: f.read(1 << 20), b''):
-            digest.update(block)
+    size, sha256 = make_tarball(directory, commit, '%s-%s/' % (name, version), tarball)
     record = {
         'rosdistro': rosdistro,
         'rosdistro_url': params.get('rosdistro_url', ''),
@@ -740,8 +1021,8 @@ def source_archive(params):
         'version': version,
         'tag': tag,
         'commit': commit,
-        'sha256': digest.hexdigest(),
-        'size': os.path.getsize(tarball),
+        'sha256': sha256,
+        'size': size,
         'packages': packages,
         'skipped': release['skip'],
     }
@@ -758,7 +1039,7 @@ def main():
     try:
         with open(os.path.join(JOB_DIR, 'params.json')) as f:
             params = json.load(f)
-        jobs = {'release_check': release_check, 'source_archive': source_archive}
+        jobs = {'release_check': release_check, 'source_archive': source_archive, 'tool_archive': tool_archive}
         if params.get('job') not in jobs:
             raise Failure('bad_parameters', '"job" must be one of %s' % ', '.join(sorted(jobs)), EXIT_FAILED)
         results, failed = jobs[params['job']](params)
